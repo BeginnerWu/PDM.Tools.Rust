@@ -1,0 +1,12 @@
+[package]
+name = "pdm-version-publisher"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "VersionPublisher"
+path = "src/main.rs"
+
+[dependencies]
+pdm-core = { path = "../pdm-core" }

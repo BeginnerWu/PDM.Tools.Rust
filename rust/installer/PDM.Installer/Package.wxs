@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+
+  <!--
+    PDM tools 安装包（Rust 版，WiX v6）。
+    升级标识（UpgradeCode）与原 C# 版安装工程保持一致，安装新版本时会自动卸载旧版。
+    安装内容：PDM tools.exe、pdm_com.dll（7 个 COM 类）、PDMUpdateManager.exe、快捷方式与安装路径注册表项。
+    不包含 server_creds.bin 等本机凭据文件；已有安装目录中的该文件在升级时会保留。
+  -->
+  <Package Name="PDM tools"
+           Version="$(var.ProductVersion)"
+           Manufacturer="WuAdrian"
+           UpgradeCode="04668088-6CCA-4840-8C4E-75411AEFAF80"
+           Scope="perMachine"
+           Language="2052"
+           Codepage="65001">
+
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="icon.ico" SourceFile="$(var.AppIcon)" />
+
+    <!-- 与原版一致：同版本可覆盖升级，禁止降级 -->
+    <MajorUpgrade DowngradeErrorMessage="已安装更高版本，无法降级安装。"
+                  Schedule="afterInstallInitialize"
+                  AllowSameVersionUpgrades="yes"
+                  AllowDowngrades="no"
+                  MigrateFeatures="yes"
+                  RemoveFeatures="ALL" />
+
+    <!-- 默认安装目录与原版一致；升级程序会通过 INSTALLFOLDER 传入原安装路径 -->
+    <Property Id="INSTALLFOLDER" Value="D:\Program Files\PDM tools" />
+
+    <Feature Id="MainFeature" Title="PDM实用工具" Level="1">
+      <ComponentGroupRef Id="RustAppFiles" />
+      <ComponentGroupRef Id="Shortcuts" />
+      <ComponentGroupRef Id="RegistryComponent" />
+    </Feature>
+
+  </Package>
+
+</Wix>

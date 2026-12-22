@@ -1,0 +1,15 @@
+[package]
+name = "pdm-com"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pdm-automation = { path = "../pdm-automation" }
+windows = { workspace = true }
+regex = { workspace = true }
+rust_xlsxwriter = { workspace = true }
+calamine = { workspace = true }

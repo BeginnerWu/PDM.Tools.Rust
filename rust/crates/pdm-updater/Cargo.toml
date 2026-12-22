@@ -1,0 +1,14 @@
+[package]
+name = "pdm-updater"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "PDMUpdateManager"
+path = "src/main.rs"
+
+[dependencies]
+pdm-core = { path = "../pdm-core" }
+pdm-win = { path = "../pdm-win" }
+windows = { workspace = true }

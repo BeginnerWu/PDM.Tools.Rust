@@ -1,0 +1,8 @@
+[package]
+name = "pdm-automation"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[dependencies]
+windows = { workspace = true }

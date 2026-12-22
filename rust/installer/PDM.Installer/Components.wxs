@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+
+  <!-- 目录结构 -->
+  <Fragment>
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="PDM tools" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ProgramMenuDir" Name="PDM tools" />
+    </StandardDirectory>
+    <StandardDirectory Id="DesktopFolder" />
+  </Fragment>
+
+  <!-- 主程序与运行时文件（不含凭据文件 server_creds.bin） -->
+  <Fragment>
+    <ComponentGroup Id="RustAppFiles" Directory="INSTALLFOLDER">
+      <Component Id="PDMToolsExe" Guid="ba669b36-c699-4224-b218-dbda3eab7984">
+        <File Id="PDMToolsExe" Name="PDM tools.exe"
+              Source="$(var.StageDir)\PDM tools.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="PdmComDll" Guid="7112468a-83d0-46d2-a0c2-b3339fedbdfc">
+        <File Id="PdmComDll" Name="pdm_com.dll"
+              Source="$(var.StageDir)\pdm_com.dll" KeyPath="yes" />
+      </Component>
+      <Component Id="UpdaterExe" Guid="663fa6ff-c85b-4605-abb5-1eb602f51a6e">
+        <File Id="UpdaterExe" Name="PDMUpdateManager.exe"
+              Source="$(var.StageDir)\PDMUpdateManager.exe" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+
+  <!-- 开始菜单与桌面快捷方式 -->
+  <Fragment>
+    <ComponentGroup Id="Shortcuts">
+      <Component Id="StartMenuShortcut" Guid="e3bb9570-0d0b-42b4-9d30-42194050d817" Directory="ProgramMenuDir">
+        <Shortcut Id="StartMenuShortcutLink"
+                  Name="PDM tools"
+                  Description="PDM tools 应用程序"
+                  Target="[INSTALLFOLDER]PDM tools.exe"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Icon="icon.ico" />
+        <RemoveFolder Id="ProgramMenuDir" On="uninstall" />
+        <RegistryValue Root="HKCU" Key="SOFTWARE\WuAdrian\PDM tools\StartMenuShortcut"
+                       Name="Installed" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Id="DesktopShortcut" Guid="f85204b6-b5a7-428b-8a34-f77ab86d04f1" Directory="DesktopFolder">
+        <Shortcut Id="DesktopShortcutLink"
+                  Name="PDM tools"
+                  Description="PDM tools 应用程序"
+                  Target="[INSTALLFOLDER]PDM tools.exe"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Icon="icon.ico" />
+        <RegistryValue Root="HKCU" Key="SOFTWARE\WuAdrian\PDM tools\DesktopShortcut"
+                       Name="Installed" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+
+  <!-- 安装路径注册表项（升级程序与旧数据迁移依赖它） -->
+  <Fragment>
+    <ComponentGroup Id="RegistryComponent" Directory="INSTALLFOLDER">
+      <Component Id="RegistryComponent" Guid="6c332351-3100-4f91-a6e5-f32a71441bba">
+        <RegistryKey Root="HKLM" Key="SOFTWARE\WuAdrian\PDM tools" ForceCreateOnInstall="yes">
+          <RegistryValue Name="InstallPath" Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
+          <RegistryValue Name="Version" Type="string" Value="$(var.ProductVersion)" />
+          <RegistryValue Name="InstallDate" Type="string" Value="[Date]" />
+        </RegistryKey>
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+
+</Wix>

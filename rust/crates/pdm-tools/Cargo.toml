@@ -1,0 +1,15 @@
+[package]
+name = "pdm-tools"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "pdm-tools"
+path = "src/main.rs"
+
+[dependencies]
+pdm-core = { path = "../pdm-core" }
+pdm-win = { path = "../pdm-win" }
+pdm-automation = { path = "../pdm-automation" }
+windows = { workspace = true }

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project Sdk="WixToolset.Sdk/6.0.0">
+  <PropertyGroup>
+    <OutputType>Package</OutputType>
+    <Platform>x64</Platform>
+    <Platforms>x64</Platforms>
+    <Configuration Condition="'$(Configuration)' == ''">Release</Configuration>
+    <Configurations>Debug;Release</Configurations>
+    <OutputName>PDM tools</OutputName>
+    <Name>PDM tools</Name>
+    <ProductVersion Condition="'$(ProductVersion)' == ''">1.0.0.0</ProductVersion>
+    <StageDir Condition="'$(StageDir)' == ''">$(MSBuildProjectDirectory)\..\..\..\dist\PDM tools (Rust)</StageDir>
+    <AppIcon Condition="'$(AppIcon)' == ''">$(MSBuildProjectDirectory)\..\..\crates\pdm-tools\resources\app.ico</AppIcon>
+    <!-- ICE48：INSTALLFOLDER 默认 D 盘与原版一致；ICE61：AllowSameVersionUpgrades 同版本覆盖属预期 -->
+    <SuppressIces>ICE48;ICE61</SuppressIces>
+    <DefineConstants>$(DefineConstants);ProductVersion=$(ProductVersion);StageDir=$(StageDir);AppIcon=$(AppIcon)</DefineConstants>
+  </PropertyGroup>
+</Project>

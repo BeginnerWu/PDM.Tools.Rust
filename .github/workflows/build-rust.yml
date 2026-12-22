@@ -1,0 +1,181 @@
+name: Rust Build and Release
+
+# 每次向 rust 分支推送代码（或手动触发）都会：
+#   1. 根据已有 v* 标签计算下一个补丁版本（首次为 1.0.0）
+#   2. 更新源码版本号并提交回 rust 分支（提交信息带 [skip ci]，不会循环触发）
+#   3. 构建、测试、生成 MSI 与便携版压缩包
+#   4. 创建 GitHub Release（标签 vX.Y.Z，与软件版本一致）并上传安装包
+on:
+  push:
+    branches: [rust]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: rust-release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    name: Build and release (Windows x64)
+    if: github.actor != 'github-actions[bot]'
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: rust
+
+    steps:
+      - name: Checkout rust branch
+        uses: actions/checkout@v4
+        with:
+          ref: rust
+          fetch-depth: 0
+
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Setup MSYS2 (UCRT64 gcc and windres)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: mingw-w64-ucrt-x86_64-gcc
+          path-type: inherit
+
+      - name: Install Rust GNU toolchain
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --no-self-update
+          rustup default stable-x86_64-pc-windows-gnu
+          rustc -Vv
+          cargo -V
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust -> target"
+          key: windows-gnu
+
+      - name: Calculate next version
+        id: version
+        run: |
+          git fetch --tags --force
+          $latest = $null
+          foreach ($t in (git tag --list "v*" --sort=-v:refname)) {
+            if ($t -match '^v(\d+)\.(\d+)\.(\d+)$') {
+              $latest = $t
+              break
+            }
+          }
+          if ($null -eq $latest) {
+            $next = "1.0.0"
+          } else {
+            $m = [regex]::Match($latest, '^v(\d+)\.(\d+)\.(\d+)$')
+            $next = "{0}.{1}.{2}" -f [int]$m.Groups[1].Value, [int]$m.Groups[2].Value, ([int]$m.Groups[3].Value + 1)
+          }
+          $tag = "v$next"
+          "version=$next" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Latest tag: $latest -> next version: $tag"
+
+      - name: Update source version files
+        run: |
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\set-version.ps1 -Version "${{ steps.version.outputs.version }}"
+          if ($LASTEXITCODE -ne 0) {
+            throw "更新版本号失败（退出码 $LASTEXITCODE）"
+          }
+
+      - name: Commit and push version bump
+        id: bump
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Cargo.toml crates/pdm-core/src/lib.rs crates/pdm-tools/resources/app.rc installer/PDM.Installer/PDM.Installer.wixproj
+          if (-not (git diff --cached --quiet)) {
+            git commit -m "chore: release v${{ steps.version.outputs.version }} [skip ci]"
+            git fetch origin rust
+            git rebase origin/rust
+            git push origin "HEAD:refs/heads/rust"
+          } else {
+            Write-Host "版本文件无变化，无需提交"
+          }
+          "sha=$(git rev-parse HEAD)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Run tests, release build and generate MSI
+        run: |
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\package-release.ps1 -NoUpload
+          if ($LASTEXITCODE -ne 0) {
+            throw "package-release.ps1 失败（退出码 $LASTEXITCODE）"
+          }
+
+      - name: Check MSI and create portable zip
+        run: |
+          $stage = "..\dist\PDM tools (Rust)"
+          $msi = Join-Path $stage "PDM tools.msi"
+          if (-not (Test-Path -LiteralPath $msi)) {
+            throw "未生成安装包：$msi"
+          }
+          $msiSize = (Get-Item -LiteralPath $msi).Length
+          if ($msiSize -lt 1MB) {
+            throw "安装包大小异常：$msiSize 字节"
+          }
+          Write-Host ("MSI OK: {0} ({1:N2} MB)" -f $msi, ($msiSize / 1MB))
+
+          $msiAsset = Join-Path $stage ("PDM-tools-{0}-win-x64.msi" -f "${{ steps.version.outputs.version }}")
+          if (Test-Path -LiteralPath $msiAsset) {
+            Remove-Item -LiteralPath $msiAsset -Force
+          }
+          Copy-Item -LiteralPath $msi -Destination $msiAsset -Force
+          Write-Host ("Versioned MSI OK: {0}" -f $msiAsset)
+
+          $zip = Join-Path $stage ("PDM-tools-{0}-win-x64-portable.zip" -f "${{ steps.version.outputs.version }}")
+          if (Test-Path -LiteralPath $zip) {
+            Remove-Item -LiteralPath $zip -Force
+          }
+          $files = @(
+            (Join-Path $stage "PDM tools.exe"),
+            (Join-Path $stage "pdm_com.dll"),
+            (Join-Path $stage "PDMUpdateManager.exe"),
+            (Join-Path $stage "VersionPublisher.exe"),
+            (Join-Path $stage "README.md")
+          )
+          Compress-Archive -LiteralPath $files -DestinationPath $zip -CompressionLevel Optimal
+          Write-Host ("Portable ZIP OK: {0}" -f $zip)
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PDM-tools-${{ steps.version.outputs.version }}-win-x64
+          path: |
+            dist/PDM tools (Rust)/PDM tools.msi
+            dist/PDM tools (Rust)/PDM-tools-${{ steps.version.outputs.version }}-win-x64.msi
+            dist/PDM tools (Rust)/PDM-tools-${{ steps.version.outputs.version }}-win-x64-portable.zip
+            dist/PDM tools (Rust)/PDM tools.exe
+            dist/PDM tools (Rust)/pdm_com.dll
+            dist/PDM tools (Rust)/PDMUpdateManager.exe
+            dist/PDM tools (Rust)/VersionPublisher.exe
+            dist/PDM tools (Rust)/README.md
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          target_commitish: ${{ steps.bump.outputs.sha }}
+          name: ${{ steps.version.outputs.tag }}
+          generate_release_notes: true
+          make_latest: true
+          files: |
+            dist/PDM tools (Rust)/PDM-tools-${{ steps.version.outputs.version }}-win-x64.msi
+            dist/PDM tools (Rust)/PDM-tools-${{ steps.version.outputs.version }}-win-x64-portable.zip

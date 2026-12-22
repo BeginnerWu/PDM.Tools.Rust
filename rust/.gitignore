@@ -1,0 +1,14 @@
+# Cargo build output
+/target/
+
+# WiX installer intermediate output
+/installer/PDM.Installer/bin/
+/installer/PDM.Installer/obj/
+
+# Local preview images / scratch files
+/preview_*.png
+/*.ico
+/*.png
+
+# 本机服务器凭据（自用，不入库）
+/server_creds.bin

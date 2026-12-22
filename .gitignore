@@ -1,0 +1,18 @@
+# Rust 构建产物
+rust/target/
+
+# 打包输出
+dist/
+
+# WiX / MSBuild 中间产物
+rust/installer/PDM.Installer/bin/
+rust/installer/PDM.Installer/obj/
+
+# 本机服务器凭据（自用，不入库）
+server_creds.bin
+**/server_creds.bin
+
+# IDE / 本地文件
+.vs/
+*.user
+*.suo
