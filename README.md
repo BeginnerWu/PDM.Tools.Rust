@@ -7,8 +7,7 @@ PDM tools 是面向 CATIA / PDM 场景的桌面工具集，当前主线为 Rust 
 | 分支 / 标签 | 说明 |
 | --- | --- |
 | `rust` | 当前开发分支，Rust 重构版源码；每次推送由 GitHub Actions 自动构建、递增版本并生成 GitHub Release |
-| `archive/master` | 旧 C# 版 `master` 分支归档（只读快照，标签指向原分支最后一次提交） |
-| `archive/main` | 旧 C# 版 `main` 分支归档（只读快照，标签指向原分支最后一次提交） |
+
 
 ## 目录结构
 
