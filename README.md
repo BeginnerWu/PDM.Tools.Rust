@@ -6,7 +6,7 @@ PDM tools 是面向 CATIA / PDM 场景的桌面工具集，当前主线为 Rust 
 
 | 分支 / 标签 | 说明 |
 | --- | --- |
-| `rust` | 当前开发分支，Rust 重构版源码；每次推送由 GitHub Actions 自动构建、递增版本并生成 GitHub Release |
+| `rust` | 当前开发分支，Rust 重构版源码；仅当程序源码/构建配置变化并推送时，由 GitHub Actions 自动构建、递增版本并生成 GitHub Release（只改 README、LICENSE 等文档不会触发） |
 
 
 ## 目录结构
@@ -28,7 +28,9 @@ rust/                              # Rust workspace（详细说明见 rust/READM
 ## 版本与发布
 
 - 版本号采用 `X.Y.Z`，从 `1.0.0` 开始；GitHub 标签为 `vX.Y.Z`，与程序版本、Release 标题一致。
-- 每次向 `rust` 分支推送代码，工作流会读取已有最大 `vX.Y.Z` 标签，将补丁号加一（首次发布为 `1.0.0`），
+- 每次向 `rust` 分支推送**程序源码或构建配置**（`rust/crates/**`、`rust/installer/**`、`rust/scripts/**`、
+  `rust/package-release.ps1`、`rust/Cargo.toml`、`rust/Cargo.lock`，排除 `*.md`）时，工作流会读取已有最大
+  `vX.Y.Z` 标签，将补丁号加一（首次发布为 `1.0.0`），
   回写版本号并提交回 `rust` 分支，然后构建 `PDM tools.msi` 与便携版 zip，创建新的 GitHub Release。
 - 客户端启动后从 GitHub Release 检查新版本并下载安装包，详见 [rust/README.md](rust/README.md)。
   客户端不使用任何令牌访问 Release，因此仓库必须为 **Public**。

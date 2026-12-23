@@ -1,13 +1,24 @@
 name: Rust Build and Release
 
-# 每次向 rust 分支推送代码（或手动触发）都会：
+# 仅当 Rust 程序源码或构建配置变化并推送到 rust 分支（或手动触发）时才会执行：
 #   1. 根据已有 v* 标签计算下一个补丁版本（首次为 1.0.0）
 #   2. 更新源码版本号并提交回 rust 分支（提交信息带 [skip ci]，不会循环触发）
 #   3. 构建、测试、生成 MSI 与便携版压缩包
 #   4. 创建 GitHub Release（标签 vX.Y.Z，与软件版本一致）并上传安装包
+# 只修改 README、LICENSE、.gitignore 等非程序文件不会触发构建/发版。
 on:
   push:
     branches: [rust]
+    paths:
+      # 程序源码与构建相关文件（只有这些变化才发布新版本）
+      - 'rust/crates/**'
+      - 'rust/installer/**'
+      - 'rust/scripts/**'
+      - 'rust/package-release.ps1'
+      - 'rust/Cargo.toml'
+      - 'rust/Cargo.lock'
+      # 排除源码目录中的文档类文件
+      - '!**/*.md'
   workflow_dispatch:
 
 permissions:

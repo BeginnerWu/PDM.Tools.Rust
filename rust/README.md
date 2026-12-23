@@ -43,7 +43,9 @@ cargo build --release --workspace
 
 仓库根目录的工作流 `.github/workflows/build-rust.yml`（要求本目录位于仓库根的 `rust/` 下）：
 
-- **触发**：每次推送到 `rust` 分支（以及 Actions 页面手动 `workflow_dispatch`）。
+- **触发**：仅当程序源码或构建配置（`crates/**`、`installer/**`、`scripts/**`、`package-release.ps1`、
+  `Cargo.toml`、`Cargo.lock`，排除 `*.md`）变化并推送到 `rust` 分支，以及在 Actions 页面手动 `workflow_dispatch`；
+  只修改 README、LICENSE、`.gitignore` 等非程序文件不会构建或发布新版本。
 - **环境**（`windows-latest`）：MSYS2 UCRT64（`gcc` 与 `windres`）+ Rust GNU 工具链
   `stable-x86_64-pc-windows-gnu` + .NET 8 SDK；WiX v6 由 NuGet 自动还原。
 - **版本规则**：从 `1.0.0` 开始；每次推送在已有最大 `vX.Y.Z` 标签基础上自动把补丁号加 1
