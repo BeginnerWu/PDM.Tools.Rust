@@ -9,7 +9,7 @@ mod mainwin;
 mod util;
 
 use pdm_core::paths::{exe_dir_file, migrate_all_old_data};
-use pdm_core::uploader::{append_log, now_text, upload_version_to_file};
+use pdm_core::uploader::{append_log, upload_version_to_file};
 use pdm_win::*;
 
 const APP_TITLE: &str = "PDM实用工具";
@@ -21,7 +21,8 @@ fn mask_arguments(args: &[String]) -> String {
         .enumerate()
         .map(|(i, a)| {
             // --version-file-upload <AssemblyPath> <ProgramName> <SftpHost> <SftpUser> <SftpPass> <RemotePath>
-            if is_upload && i == 5 {
+            // argv[0] 为 exe 路径，密码在索引 6（5 是用户名）
+            if is_upload && i == 6 {
                 "******".to_string()
             } else {
                 a.clone()
@@ -125,11 +126,12 @@ fn main() {
     install_panic_logger();
     install_crash_logger();
     let args: Vec<String> = std::env::args().collect();
-    let log_path = exe_dir_file("version_upload.log");
-    append_log(&log_path, "PDM tools starting...");
-    append_log(&log_path, &format!("Arguments: {}", mask_arguments(&args)));
 
+    // 仅在版本文件上传模式下写 version_upload.log；普通启动不产生/不追加该日志。
     if args.len() > 1 && args[1] == "--version-file-upload" {
+        let log_path = exe_dir_file("version_upload.log");
+        append_log(&log_path, "PDM tools starting...");
+        append_log(&log_path, &format!("Arguments: {}", mask_arguments(&args)));
         append_log(&log_path, "Version file upload mode detected");
         if args.len() < 7 {
             append_log(
@@ -155,10 +157,7 @@ fn main() {
     com::ensure_registered();
 
     // 启动时迁移历史用户数据文件（config.dat / catia_export_path.txt / update_config.json）
-    let migrated = migrate_all_old_data();
-    if !migrated.is_empty() {
-        append_log(&log_path, &format!("Migrated user data files at {}", now_text()));
-    }
+    let _ = migrate_all_old_data();
 
     let (mutex, already_exists) = create_single_instance_mutex("PDM_Tool_SingleInstance_Mutex");
     if already_exists {
@@ -179,4 +178,30 @@ fn main() {
         mainwin::run(outcome.user, outcome.attrs);
     }
     let _ = mutex;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn masks_upload_password_only() {
+        let args: Vec<String> = [
+            "C:/PDM tools.exe",
+            "--version-file-upload",
+            "app.exe",
+            "PDM",
+            "host",
+            "user",
+            "s3cret",
+            "/data/ver.dat",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let masked = mask_arguments(&args);
+        assert!(!masked.contains("s3cret"), "密码不应出现在日志参数中：{masked}");
+        assert!(masked.contains("user"));
+        assert!(masked.contains("******"));
+    }
 }

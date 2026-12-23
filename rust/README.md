@@ -177,7 +177,7 @@ cd rust
   未通过 `-user/-pass` 指定凭据时自动读取环境变量 `PDM_SFTP_*` 或同目录 `server_creds.bin`；
   服务器地址取 `-host` / 环境变量 `PDM_SFTP_HOST` / `server_creds.bin` 中的 `Host`，不再内置默认地址，
   缺少地址或凭据时退出码为 1，`-port` 非法时保持 22。
-- **主程序启动日志**：`version_upload.log` 写在 exe 目录，参数中的密码位置会打码为 `******`。
+- **版本上传日志**：仅在使用 `--version-file-upload` 模式时写入 exe 目录下的 `version_upload.log`，普通启动不写任何日志文件；日志中的 SFTP 密码会打码为 `******`。
 
 ## 5. 指标实测与说明
 

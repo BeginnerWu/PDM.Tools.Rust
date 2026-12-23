@@ -639,25 +639,39 @@ fn handle_events(st: &mut LoginState) {
                     &format!("无法连接到服务器，请检查网络连接和凭据配置。\n\n详细信息：{detail}"),
                     "连接失败",
                 );
-            }
-            Event::Init(Err(InitErr::Msg(m))) => {
-                fail_init(st, &m, "错误");
-            }
-            Event::Update(Ok(Some(release))) => {
-                // 已登录关闭窗口后不再提示；否则在登录前询问是否更新。
-                if st.finished.is_some() {
-                    continue;
-                }
-                if st.init_state == InitState::Ready {
+                // 连接失败不影响版本更新提示：初始化阶段暂存的更新结果在这里补弹。
+                if let Some(release) = st.pending_update.take() {
                     if prompt_update(st, &release) {
                         return;
                     }
-                    if st.pending_login {
-                        st.pending_login = false;
-                        click_login(st);
+                }
+            }
+            Event::Init(Err(InitErr::Msg(m))) => {
+                fail_init(st, &m, "错误");
+                if let Some(release) = st.pending_update.take() {
+                    if prompt_update(st, &release) {
+                        return;
                     }
-                } else {
+                }
+            }
+            Event::Update(Ok(Some(release))) => {
+                // 已登录关闭窗口后不再提示。
+                if st.finished.is_some() {
+                    continue;
+                }
+                // 初始化仍在连接服务器时暂存，连接有结果后（成功或失败）再提示，
+                // 避免提示打断连接流程；未配置服务器/连接失败时直接提示，
+                // 不能因为连不上 PDM 服务器而屏蔽 GitHub 版本更新。
+                if st.init_state == InitState::Loading {
                     st.pending_update = Some(release);
+                    continue;
+                }
+                if prompt_update(st, &release) {
+                    return;
+                }
+                if st.pending_login && st.init_state == InitState::Ready {
+                    st.pending_login = false;
+                    click_login(st);
                 }
             }
             Event::Update(Ok(None)) | Event::Update(Err(_)) => {}
