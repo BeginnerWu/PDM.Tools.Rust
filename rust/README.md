@@ -158,11 +158,11 @@ cd rust
 - **登录与版本校验**：登录窗初始化时通过一次 SFTP 连接读取 `users.json`、`setting.dat`（不再读取
   `update/ver.dat`）；服务器地址首次为空并显示占位提示，输入后保存到 `config.dat` 供下次直接回填引用；
   「记住密码」只回填账号密码，**不再自动登录**，需手动点击“确定”。
-  版本检查在后台独立线程访问 GitHub API
-  `https://api.github.com/repos/BeginnerWu/PDM.Tools.Rust/releases/latest`，不阻塞登录；若最新 Release 版本
-  （`tag_name` 去掉前缀 `v`）高于当前程序版本（`APP_VERSION`），在数据就绪后、登录前弹窗询问。
-  用户确认后启动 `PDMUpdateManager.exe <主程序路径>` 并退出主程序；选择暂不更新或 GitHub 不可达时继续登录
-  （失败仅写入 `PDM_TRACE` 日志，不弹错误框）。
+  点击“确定”后先用已加载的用户列表做本地凭据校验；校验通过才在后台请求 GitHub API
+  `https://api.github.com/repos/BeginnerWu/PDM.Tools.Rust/releases/latest`（连接超时 3s / 总超时 5s，期间标题显示
+  “正在检测版本更新…”并禁用登录按钮）。若最新 Release 版本（`tag_name` 去掉前缀 `v`）高于当前程序版本
+  （`APP_VERSION`），弹窗询问是否立即更新：用户确认后启动 `PDMUpdateManager.exe <主程序路径>` 并退出主程序；
+  选择暂不更新、无更新或检查失败/超时（失败仅写入 `PDM_TRACE` 日志，不弹错误框）均继续正常登录。
 - **升级程序**：支持 `PDMUpdateManager.exe <InstallerPath> <MainExePath>`（两参数）；或
   `PDMUpdateManager.exe <MainExePath>`（单参数，主程序调用）：先在自身目录 `update_temp\*.msi` 查找缓存安装包，
   没有则调用 GitHub API 获取最新 Release，选择 `.msi` 资产（优先 `PDM tools.msi`，否则任意 `.msi`）并从

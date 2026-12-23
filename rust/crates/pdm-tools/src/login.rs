@@ -27,6 +27,7 @@ pub struct LoginOutcome {
 
 const CLASS_NAME: &str = "PdmLoginWnd";
 const TITLE_LOGIN: &str = "登录";
+const TITLE_CONNECTING: &str = "登录 - 正在连接服务器…";
 const TITLE_CHECKING: &str = "登录 - 正在检测版本更新…";
 const ID_BG1: usize = 90;
 const ID_BG2: usize = 91;
@@ -92,11 +93,12 @@ struct LoginState {
     attrs: CustomAttrs,
     queue: Arc<Mutex<VecDeque<Event>>>,
     init_state: InitState,
-    /// 加载未完成时用户点了“确定”：加载完成后自动继续登录
+    /// 加载未完成时用户点了“确定”：加载完成后自动继续登录（含凭据校验与版本检查）
     pending_login: bool,
-    /// 版本检查先返回但用户数据尚未加载完成时暂存，就绪后再提示更新
-    pending_update: Option<ReleaseInfo>,
-    logging_in: bool,
+    /// 已通过本地凭据校验，正在等待 GitHub 版本检查结果
+    checking_update: bool,
+    /// 凭据校验通过、等待版本检查结束后完成登录的用户
+    pending_user: Option<UserInfo>,
     attempts: i32,
     finished: Option<LoginOutcome>,
 }
@@ -120,8 +122,8 @@ pub fn run() -> Option<LoginOutcome> {
         queue: Arc::new(Mutex::new(VecDeque::new())),
         init_state: InitState::Loading,
         pending_login: false,
-        pending_update: None,
-        logging_in: false,
+        checking_update: false,
+        pending_user: None,
         attempts: 0,
         finished: None,
     });
@@ -136,7 +138,6 @@ pub fn run() -> Option<LoginOutcome> {
     load_config_to_ui(unsafe { &mut *ptr });
     show(hwnd, true);
     start_init(unsafe { &mut *ptr });
-    start_update_check(unsafe { &mut *ptr });
     run_message_loop(Some(hwnd));
     let state = unsafe { Box::from_raw(ptr) };
     state.finished
@@ -312,12 +313,11 @@ fn start_init(st: &mut LoginState) {
     let queue = st.queue.clone();
     let hwnd_raw = st.hwnd.0 as usize;
     let base = st.base_dir.trim_end_matches('/').to_string();
-    // 初始化读取 users.json / setting.dat，同时在后台检查 GitHub 版本更新；
-    // 在标题栏给出可见的“正在检测版本更新”状态。
-    set_text(st.hwnd, TITLE_CHECKING);
+    // 初始化读取 users.json / setting.dat，在标题栏给出可见的连接状态。
+    set_text(st.hwnd, TITLE_CONNECTING);
 
     // 初始化：一次 SSH 连接读取 users.json / setting.dat，避免多次握手导致“数据未就绪”。
-    // 版本检查已改为后台访问 GitHub Release，不阻塞登录初始化。
+    // 版本检查放在用户点击登录、凭据校验通过之后执行。
     spawn(move || {
         let push = |ev: Event| {
             queue.lock().unwrap().push_back(ev);
@@ -379,13 +379,18 @@ fn start_init(st: &mut LoginState) {
     });
 }
 
-/// 后台检查 GitHub 最新 Release（不阻塞登录；网络不可用时静默跳过，仅记录 trace）。
+/// 点击登录且本地凭据校验通过后，后台检查 GitHub 最新 Release。
+/// 使用更短的超时（连接 3s / 总 5s）：超时、失败一律按“无更新”继续登录，不能卡住登录流程。
 fn start_update_check(st: &mut LoginState) {
     let queue = st.queue.clone();
     let hwnd_raw = st.hwnd.0 as usize;
     spawn(move || {
         let local = pdm_core::version::current_version();
-        let result = pdm_core::github::check_for_update(&local);
+        let result = pdm_core::github::check_for_update_with_timeouts(
+            &local,
+            std::time::Duration::from_secs(3),
+            std::time::Duration::from_secs(5),
+        );
         match &result {
             Ok(Some(rel)) => pdm_automation::trace(&format!(
                 "github update check: local={local} latest_tag={} update_available=true url={}",
@@ -394,7 +399,9 @@ fn start_update_check(st: &mut LoginState) {
             Ok(None) => pdm_automation::trace(&format!(
                 "github update check: local={local} no update"
             )),
-            Err(e) => pdm_automation::trace(&format!("github update check failed: {e}")),
+            Err(e) => pdm_automation::trace(&format!(
+                "github update check failed: {e} (treated as no update, login continues)"
+            )),
         }
         queue.lock().unwrap().push_back(Event::Update(result));
         post_message_raw(hwnd_raw as isize, WM_APP_WORKER);
@@ -451,12 +458,14 @@ fn load_config_to_ui(st: &mut LoginState) {
 }
 
 fn click_login(st: &mut LoginState) {
-    if st.logging_in || st.finished.is_some() {
+    // 检查版本更新期间忽略再次点击（按钮同时置灰），避免重复请求/重复弹窗
+    if st.checking_update || st.finished.is_some() {
         return;
     }
     match st.init_state {
         InitState::Loading => {
-            // 仍在连接/加载：不弹“数据未就绪”打断用户，记录意图，加载完成后自动继续登录
+            // 仍在连接/加载：不弹“数据未就绪”打断用户，记录意图，
+            // 加载完成后自动继续（仍会先做凭据校验与版本检查）
             st.pending_login = true;
             return;
         }
@@ -491,35 +500,51 @@ fn click_login(st: &mut LoginState) {
         msg_warn(Some(st.hwnd), "正在连接服务器并加载用户数据，请稍候...", "数据未就绪");
         return;
     };
-    st.logging_in = true;
+    // 先用已加载的用户列表做本地校验（不联网），凭据错误直接提示，不进入版本检查
     match validate_local(&users, &username, &password) {
         Ok(user) => {
             st.attempts = 0;
-            let attrs_out = st.attrs.clone();
-            st.finished = Some(LoginOutcome { user, attrs: attrs_out });
+            // 先保存界面配置：若随后选择立即更新会直接退出，下次打开仍能回填
             save_config_from_ui(st);
-            destroy_window(st.hwnd);
+            st.pending_user = Some(user);
+            // 版本检查：按钮置灰、标题提示“正在检测版本更新…”，由后台线程请求 GitHub
+            st.checking_update = true;
+            set_enabled(st.login_btn, false);
+            set_text(st.hwnd, TITLE_CHECKING);
+            start_update_check(st);
         }
         Err(message) => {
-            st.attempts += 1;
-            let remaining = MAX_LOGIN_ATTEMPTS - st.attempts;
-            show(st.hwnd, true);
-            bring_to_front(st.hwnd);
-            if message.contains("锁定") {
-                message_box(Some(st.hwnd), &message, "账号锁定", Buttons::Ok, Icon::Warning, false);
-            } else if remaining > 0 {
-                msg_error(Some(st.hwnd), &format!("{message}\n剩余尝试次数：{remaining}"), "登录失败");
-            } else {
-                start_lock(st, username.clone());
-                message_box(Some(st.hwnd), "账号已被锁定，请联系管理员解锁。", "账号锁定", Buttons::Ok, Icon::Warning, false);
-            }
-            set_text(st.pwd, "");
-            unsafe {
-                let _ = SetFocus(st.pwd);
-            }
+            handle_login_auth_error(st, &username, &message);
         }
     }
-    st.logging_in = false;
+}
+
+/// 本地凭据校验失败：累计尝试次数，达到上限时锁定账号。
+fn handle_login_auth_error(st: &mut LoginState, username: &str, message: &str) {
+    st.attempts += 1;
+    let remaining = MAX_LOGIN_ATTEMPTS - st.attempts;
+    show(st.hwnd, true);
+    bring_to_front(st.hwnd);
+    if message.contains("锁定") {
+        message_box(Some(st.hwnd), message, "账号锁定", Buttons::Ok, Icon::Warning, false);
+    } else if remaining > 0 {
+        msg_error(Some(st.hwnd), &format!("{message}\n剩余尝试次数：{remaining}"), "登录失败");
+    } else {
+        start_lock(st, username.to_string());
+        message_box(Some(st.hwnd), "账号已被锁定，请联系管理员解锁。", "账号锁定", Buttons::Ok, Icon::Warning, false);
+    }
+    set_text(st.pwd, "");
+    unsafe {
+        let _ = SetFocus(st.pwd);
+    }
+}
+
+/// 凭据已校验通过：写入登录结果并关闭登录窗，进入主程序。
+fn complete_login(st: &mut LoginState, user: UserInfo) {
+    st.attempts = 0;
+    let attrs_out = st.attrs.clone();
+    st.finished = Some(LoginOutcome { user, attrs: attrs_out });
+    destroy_window(st.hwnd);
 }
 
 fn start_lock(st: &mut LoginState, username: String) {
@@ -620,14 +645,8 @@ fn handle_events(st: &mut LoginState) {
                 st.users = Some(init.users);
                 st.attrs = init.attrs;
                 st.init_state = InitState::Ready;
-                // 若版本检查结果先到，则在数据就绪后、登录前提示更新；
-                // 用户选择暂不更新则继续后续登录流程。
-                if let Some(release) = st.pending_update.take() {
-                    if prompt_update(st, &release) {
-                        return;
-                    }
-                }
                 // 仅在加载期间用户主动点过“确定”时自动继续登录；不再自动登录。
+                // click_login 会先做本地凭据校验，再进入版本检查。
                 if st.pending_login {
                     st.pending_login = false;
                     click_login(st);
@@ -639,42 +658,30 @@ fn handle_events(st: &mut LoginState) {
                     &format!("无法连接到服务器，请检查网络连接和凭据配置。\n\n详细信息：{detail}"),
                     "连接失败",
                 );
-                // 连接失败不影响版本更新提示：初始化阶段暂存的更新结果在这里补弹。
-                if let Some(release) = st.pending_update.take() {
-                    if prompt_update(st, &release) {
-                        return;
-                    }
-                }
             }
             Event::Init(Err(InitErr::Msg(m))) => {
                 fail_init(st, &m, "错误");
-                if let Some(release) = st.pending_update.take() {
+            }
+            Event::Update(result) => {
+                // 仅处理本次点击登录发起的版本检查；非检查状态的结果（如已取消）忽略
+                if !st.checking_update {
+                    continue;
+                }
+                st.checking_update = false;
+                set_enabled(st.login_btn, true);
+                set_text(st.hwnd, TITLE_LOGIN);
+                // 有新版本时询问；用户选择“是”会拉起更新器并退出进程（不登录）。
+                // 用户选择暂不更新、无更新、或检查失败/超时，都按正常登录继续。
+                if let Ok(Some(release)) = result {
                     if prompt_update(st, &release) {
                         return;
                     }
                 }
-            }
-            Event::Update(Ok(Some(release))) => {
-                // 已登录关闭窗口后不再提示。
-                if st.finished.is_some() {
-                    continue;
-                }
-                // 初始化仍在连接服务器时暂存，连接有结果后（成功或失败）再提示，
-                // 避免提示打断连接流程；未配置服务器/连接失败时直接提示，
-                // 不能因为连不上 PDM 服务器而屏蔽 GitHub 版本更新。
-                if st.init_state == InitState::Loading {
-                    st.pending_update = Some(release);
-                    continue;
-                }
-                if prompt_update(st, &release) {
+                if let Some(user) = st.pending_user.take() {
+                    complete_login(st, user);
                     return;
                 }
-                if st.pending_login && st.init_state == InitState::Ready {
-                    st.pending_login = false;
-                    click_login(st);
-                }
             }
-            Event::Update(Ok(None)) | Event::Update(Err(_)) => {}
             Event::Locked(Ok(list)) => {
                 st.users = Some(list);
             }

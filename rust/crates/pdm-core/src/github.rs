@@ -33,11 +33,11 @@ pub struct ReleaseInfo {
     pub html_url: String,
 }
 
-fn api_agent() -> ureq::Agent {
+fn api_agent_with_timeouts(connect: Duration, total: Duration) -> ureq::Agent {
     let ua = format!("PDM-tools/{}", crate::APP_VERSION);
     ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(6))
-        .timeout(Duration::from_secs(12))
+        .timeout_connect(connect)
+        .timeout(total)
         .user_agent(&ua)
         .build()
 }
@@ -134,8 +134,19 @@ pub fn parse_latest_release(json_text: &str) -> Result<ReleaseInfo, String> {
 
 /// 获取 GitHub 最新正式 Release 信息。
 pub fn fetch_latest_release() -> Result<ReleaseInfo, String> {
+    fetch_latest_release_with_timeouts(
+        Duration::from_secs(6),
+        Duration::from_secs(12),
+    )
+}
+
+/// 按指定连接/总超时获取 GitHub 最新正式 Release 信息。
+pub fn fetch_latest_release_with_timeouts(
+    connect: Duration,
+    total: Duration,
+) -> Result<ReleaseInfo, String> {
     let url = latest_release_api_url();
-    let response = api_agent()
+    let response = api_agent_with_timeouts(connect, total)
         .get(&url)
         .set("Accept", "application/vnd.github+json")
         .set("X-GitHub-Api-Version", "2022-11-28")
@@ -150,6 +161,20 @@ pub fn fetch_latest_release() -> Result<ReleaseInfo, String> {
 /// 查询是否有比 `current_version` 更新的正式版本；无更新返回 `Ok(None)`。
 pub fn check_for_update(current_version: &str) -> Result<Option<ReleaseInfo>, String> {
     let release = fetch_latest_release()?;
+    if is_newer(&release.version, current_version) {
+        Ok(Some(release))
+    } else {
+        Ok(None)
+    }
+}
+
+/// 带超时的更新检查（登录前同步等待结果时使用更短的超时，避免阻塞登录）。
+pub fn check_for_update_with_timeouts(
+    current_version: &str,
+    connect: Duration,
+    total: Duration,
+) -> Result<Option<ReleaseInfo>, String> {
+    let release = fetch_latest_release_with_timeouts(connect, total)?;
     if is_newer(&release.version, current_version) {
         Ok(Some(release))
     } else {
