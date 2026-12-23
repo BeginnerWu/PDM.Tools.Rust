@@ -8,7 +8,7 @@
     <Configurations>Debug;Release</Configurations>
     <OutputName>PDM tools</OutputName>
     <Name>PDM tools</Name>
-    <ProductVersion Condition="'$(ProductVersion)' == ''">1.0.0.0</ProductVersion>
+    <ProductVersion Condition="'$(ProductVersion)' == ''">1.0.1.0</ProductVersion>
     <StageDir Condition="'$(StageDir)' == ''">$(MSBuildProjectDirectory)\..\..\..\dist\PDM tools (Rust)</StageDir>
     <AppIcon Condition="'$(AppIcon)' == ''">$(MSBuildProjectDirectory)\..\..\crates\pdm-tools\resources\app.ico</AppIcon>
     <!-- ICE48：INSTALLFOLDER 默认 D 盘与原版一致；ICE61：AllowSameVersionUpgrades 同版本覆盖属预期 -->
