@@ -11,8 +11,9 @@
     <ProductVersion Condition="'$(ProductVersion)' == ''">1.0.6.0</ProductVersion>
     <StageDir Condition="'$(StageDir)' == ''">$(MSBuildProjectDirectory)\..\..\..\dist\PDM tools (Rust)</StageDir>
     <AppIcon Condition="'$(AppIcon)' == ''">$(MSBuildProjectDirectory)\..\..\crates\pdm-tools\resources\app.ico</AppIcon>
+    <SignCertPath Condition="'$(SignCertPath)' == ''">$(MSBuildProjectDirectory)\..\..\certs\PDM-tools-code-signing.cer</SignCertPath>
     <!-- ICE48：INSTALLFOLDER 默认 D 盘与原版一致；ICE61：AllowSameVersionUpgrades 同版本覆盖属预期 -->
     <SuppressIces>ICE48;ICE61</SuppressIces>
-    <DefineConstants>$(DefineConstants);ProductVersion=$(ProductVersion);StageDir=$(StageDir);AppIcon=$(AppIcon)</DefineConstants>
+    <DefineConstants>$(DefineConstants);ProductVersion=$(ProductVersion);StageDir=$(StageDir);AppIcon=$(AppIcon);SignCertPath=$(SignCertPath)</DefineConstants>
   </PropertyGroup>
 </Project>

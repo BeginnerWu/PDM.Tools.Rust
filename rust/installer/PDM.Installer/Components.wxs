@@ -27,6 +27,11 @@
         <File Id="UpdaterExe" Name="PDMUpdateManager.exe"
               Source="$(var.StageDir)\PDMUpdateManager.exe" KeyPath="yes" />
       </Component>
+      <!-- 公钥证书随安装包落地，仅用于安装时导入本机受信任存储；卸载会删除该文件，但证书存储中的信任保留 -->
+      <Component Id="CodeSigningCert" Guid="0d2f0d1c-58a4-4c03-96d8-2f7e6e8b3a51">
+        <File Id="CodeSigningCertFile" Name="PDM-tools-code-signing.cer"
+              Source="$(var.SignCertPath)" KeyPath="yes" />
+      </Component>
     </ComponentGroup>
   </Fragment>
 

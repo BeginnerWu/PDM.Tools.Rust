@@ -65,10 +65,18 @@ cargo build --release --workspace
   `PDMUpdateManager.exe`、`VersionPublisher.exe` 与 `PDM tools.msi` 签名（SHA256 + RFC3161 时间戳，
   时间戳服务不可用时回退为不带时间戳），发布前逐个校验签名，缺签名会直接失败。公钥证书位于
   `rust/certs/PDM-tools-code-signing.cer`。
-  - 本机信任（消除自己电脑的“未知发布者”提示，无需管理员权限）：
+  - **MSI 安装时自动信任（本机所有用户）**：安装包内附带公钥证书
+    `PDM-tools-code-signing.cer`，安装阶段以管理员权限执行延迟自定义操作
+    `certutil -addstore`，把证书写入本机 `LocalMachine\Root` 与
+    `LocalMachine\TrustedPublisher`，装一次后本机所有用户都信任发布者。安装前按证书指纹检查
+    对应存储：已存在则跳过（升级时不会重复导入，缺失其中一个会只补另一个）；卸载时只移除
+    安装目录里的 `.cer` 文件，证书存储中的信任保留；修复安装时若证书被删会重新导入。
+    首次安装的 UAC 提示发生在证书导入之前，仍可能显示“未知发布者”，接受后安装完成即写入信任，
+    后续升级、运行及文件属性中显示发布者 `BeginnerWu`。
+  - 未通过 MSI 安装（便携版）或只需要当前用户信任时，可手动运行
     `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\trust-signing-cert.ps1`
-    （把公钥证书导入当前用户的 `Root` 与 `TrustedPublisher` 存储）。
-  - 其他未导入该证书的电脑仍会显示未知发布者/SmartScreen 提示（自签名证书的固有限制）。
+    （仅把公钥证书导入当前用户的 `Root` 与 `TrustedPublisher` 存储，无需管理员权限）。
+  - 从未导入该证书的电脑仍会显示未知发布者/SmartScreen 提示（自签名证书的固有限制）。
   - 本地签名构建：设置环境变量 `PDM_SIGN_PFX_PATH`（PFX 路径）与 `PDM_SIGN_PFX_PASSWORD` 后运行
     `package-release.ps1`；不设置则跳过签名。私钥 PFX 仅保存在 GitHub Secrets，`.gitignore` 已忽略
     `*.pfx`/`*.p12`/`*.pvk`。

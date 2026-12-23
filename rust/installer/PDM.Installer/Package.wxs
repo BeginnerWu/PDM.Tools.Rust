@@ -30,6 +30,48 @@
     <!-- 默认安装目录与原版一致；升级程序会通过 INSTALLFOLDER 传入原安装路径 -->
     <Property Id="INSTALLFOLDER" Value="D:\Program Files\PDM tools" />
 
+    <!--
+      安装时自动把自签名代码签名证书导入本机 Root / TrustedPublisher（LocalMachine），
+      装一次后本机所有用户都信任发布者。若对应存储中已有该证书（按指纹判断）则跳过，
+      升级时不会重复导入；卸载时不删除证书。
+    -->
+    <Property Id="PDM_SIGN_CERT_ROOT">
+      <RegistrySearch Id="SearchSignCertRoot" Root="HKLM"
+                      Key="SOFTWARE\Microsoft\SystemCertificates\Root\Certificates\9BF6AF2498267B8A9C3AC1AE45EFB1F4CD3E7580"
+                      Name="Blob" Type="raw" Bitness="always64" />
+    </Property>
+    <Property Id="PDM_SIGN_CERT_PUBLISHER">
+      <RegistrySearch Id="SearchSignCertPublisher" Root="HKLM"
+                      Key="SOFTWARE\Microsoft\SystemCertificates\TrustedPublisher\Certificates\9BF6AF2498267B8A9C3AC1AE45EFB1F4CD3E7580"
+                      Name="Blob" Type="raw" Bitness="always64" />
+    </Property>
+
+    <!-- certutil 默认操作 LocalMachine 存储；延迟自定义操作以管理员（SYSTEM）身份执行 -->
+    <CustomAction Id="RollbackSignCertRoot" Directory="INSTALLFOLDER"
+                  ExeCommand="&quot;[SystemFolder]certutil.exe&quot; -delstore Root 9BF6AF2498267B8A9C3AC1AE45EFB1F4CD3E7580"
+                  Execute="rollback" Impersonate="no" Return="ignore" />
+    <CustomAction Id="RollbackSignCertPublisher" Directory="INSTALLFOLDER"
+                  ExeCommand="&quot;[SystemFolder]certutil.exe&quot; -delstore TrustedPublisher 9BF6AF2498267B8A9C3AC1AE45EFB1F4CD3E7580"
+                  Execute="rollback" Impersonate="no" Return="ignore" />
+    <CustomAction Id="ImportSignCertRoot" Directory="INSTALLFOLDER"
+                  ExeCommand="&quot;[SystemFolder]certutil.exe&quot; -addstore -f Root &quot;[INSTALLFOLDER]PDM-tools-code-signing.cer&quot;"
+                  Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="ImportSignCertPublisher" Directory="INSTALLFOLDER"
+                  ExeCommand="&quot;[SystemFolder]certutil.exe&quot; -addstore -f TrustedPublisher &quot;[INSTALLFOLDER]PDM-tools-code-signing.cer&quot;"
+                  Execute="deferred" Impersonate="no" Return="check" />
+
+    <InstallExecuteSequence>
+      <!-- 仅在安装/修复且对应存储尚无证书时执行；NOT REMOVE 排除卸载 -->
+      <Custom Action="RollbackSignCertRoot" After="InstallFiles"
+              Condition="NOT REMOVE AND NOT PDM_SIGN_CERT_ROOT" />
+      <Custom Action="ImportSignCertRoot" After="RollbackSignCertRoot"
+              Condition="NOT REMOVE AND NOT PDM_SIGN_CERT_ROOT" />
+      <Custom Action="RollbackSignCertPublisher" After="ImportSignCertRoot"
+              Condition="NOT REMOVE AND NOT PDM_SIGN_CERT_PUBLISHER" />
+      <Custom Action="ImportSignCertPublisher" After="RollbackSignCertPublisher"
+              Condition="NOT REMOVE AND NOT PDM_SIGN_CERT_PUBLISHER" />
+    </InstallExecuteSequence>
+
     <Feature Id="MainFeature" Title="PDM实用工具" Level="1">
       <ComponentGroupRef Id="RustAppFiles" />
       <ComponentGroupRef Id="Shortcuts" />
