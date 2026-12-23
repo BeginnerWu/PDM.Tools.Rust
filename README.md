@@ -39,4 +39,6 @@ rust/                              # Rust workspace（详细说明见 rust/READM
 
 ## 许可
 
-内部工具，未声明开源许可。
+**Copyright (c) 2026 BeginnerWu. All rights reserved.**
+
+本仓库仅供作者个人自用，源码公开仅用于本人跨设备查看与备份，**未授予任何人使用许可**。除 GitHub 平台内浏览及按平台功能创建 Fork 外，任何人不得使用、复制、修改、分发、运行、部署或商用本作品的任何部分。详见 [LICENSE](LICENSE)。
