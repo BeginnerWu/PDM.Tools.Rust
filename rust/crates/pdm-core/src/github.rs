@@ -1,21 +1,25 @@
 //! GitHub Release 更新检查与下载。
 //!
 //! 发布仓库固定为 `BeginnerWu/PDM.Tools.Rust`（Release 标签形如 `v1.0.0`）。
-//! 客户端通过 GitHub API 获取最新正式 Release，并选择其中的 `.msi` 安装包下载。
-//! 注意：仓库必须为公开仓库，否则未认证的客户端无法读取 Release（返回 404）。
+//! 更新检查直接访问网页版 `https://github.com/<repo>/releases/latest` 的 302 跳转，
+//! 从 `Location` 解析最新标签，不依赖 `api.github.com`：
+//! - 不受 GitHub REST API 每小时 60 次的匿名调用配额限制；
+//! - 部分网络环境会把 `api.github.com` 重定向到 `github.com` 导致 API 404，网页地址仍可用。
+//! 安装包按发布约定 `PDM-tools-<version>-win-x64.msi` 拼出直链下载。
 
 use crate::version::{is_newer, parse_version};
-use serde_json::Value;
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Write};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// GitHub 发布仓库（owner/repo）。
 pub const GITHUB_REPO: &str = "BeginnerWu/PDM.Tools.Rust";
-/// 最新正式 Release 的 API 地址。
-pub fn latest_release_api_url() -> String {
-    format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest")
+
+/// 最新正式 Release 的网页地址（302 跳转到 `/releases/tag/<tag>`）。
+pub fn latest_release_page_url() -> String {
+    format!("https://github.com/{GITHUB_REPO}/releases/latest")
 }
 
 /// 解析后的最新 Release 信息。
@@ -25,119 +29,99 @@ pub struct ReleaseInfo {
     pub tag_name: String,
     /// 去掉前缀 v 的版本号，如 `1.0.1`。
     pub version: String,
-    /// 选中的安装包文件名，如 `PDM tools.msi`。
+    /// 选中的安装包文件名，如 `PDM-tools-1.0.1-win-x64.msi`。
     pub asset_name: String,
-    /// 安装包浏览器下载地址（`browser_download_url`）。
+    /// 安装包下载地址。
     pub download_url: String,
     /// Release 页面地址。
     pub html_url: String,
 }
 
-fn api_agent_with_timeouts(connect: Duration, total: Duration) -> ureq::Agent {
-    let ua = format!("PDM-tools/{}", crate::APP_VERSION);
-    ureq::AgentBuilder::new()
-        .timeout_connect(connect)
-        .timeout(total)
-        .user_agent(&ua)
-        .build()
+fn tls_connector() -> Result<Arc<native_tls::TlsConnector>, String> {
+    native_tls::TlsConnector::new()
+        .map(Arc::new)
+        .map_err(|e| format!("初始化系统 TLS 连接器失败：{e}"))
 }
 
-fn download_agent() -> ureq::Agent {
+/// 查询最新版本用的 Agent：不自动跟随重定向，便于从 302 的 `Location` 读取标签。
+fn lookup_agent_with_timeouts(
+    connect: Duration,
+    total: Duration,
+) -> Result<ureq::Agent, String> {
     let ua = format!("PDM-tools/{}", crate::APP_VERSION);
-    ureq::AgentBuilder::new()
+    // ureq 只启用 native-tls 而未启用默认 rustls 时不会自动使用 TLS 后端，必须显式注入 connector；
+    // 否则 HTTPS 请求会直接失败：no TLS backend is configured。
+    Ok(ureq::AgentBuilder::new()
+        .timeout_connect(connect)
+        .timeout(total)
+        .redirects(0)
+        .user_agent(&ua)
+        .tls_connector(tls_connector()?)
+        .build())
+}
+
+fn download_agent() -> Result<ureq::Agent, String> {
+    let ua = format!("PDM-tools/{}", crate::APP_VERSION);
+    Ok(ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(15))
         .timeout_read(Duration::from_secs(120))
         .user_agent(&ua)
-        .build()
+        .tls_connector(tls_connector()?)
+        .build())
 }
 
 fn http_error(action: &str, err: ureq::Error) -> String {
     match err {
-        ureq::Error::Status(code, response) => {
-            let body = response.into_string().unwrap_or_default();
-            let api_msg = serde_json::from_str::<Value>(&body)
-                .ok()
-                .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(str::to_string));
+        ureq::Error::Status(code, _) => {
             let hint = match code {
                 404 => "（仓库或 Release 不存在；若仓库为私有，请将其设为公开）",
-                403 | 429 => "（可能触发 GitHub API 访问频率限制）",
+                403 | 429 => "（GitHub 访问受限或被限流）",
                 _ => "",
             };
-            match api_msg {
-                Some(msg) => format!("{action}失败：HTTP {code} {msg}{hint}"),
-                None => format!("{action}失败：HTTP {code}{hint}"),
-            }
+            format!("{action}失败：HTTP {code}{hint}")
         }
         ureq::Error::Transport(t) => format!("{action}失败：{t}"),
     }
 }
 
-/// 解析 GitHub `releases/latest` 返回的 JSON，挑选 `.msi` 安装包。
-pub fn parse_latest_release(json_text: &str) -> Result<ReleaseInfo, String> {
-    let value: Value = serde_json::from_str(json_text)
-        .map_err(|e| format!("解析 GitHub Release 数据失败：{e}"))?;
-    let tag_name = value
-        .get("tag_name")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "GitHub Release 缺少 tag_name".to_string())?
-        .to_string();
-    let version = tag_name
+/// 从 `https://github.com/<repo>/releases/tag/<tag>`（或相对路径）中提取标签名。
+pub fn parse_tag_from_release_location(location: &str) -> Option<String> {
+    let location = location.trim().split(['?', '#']).next().unwrap_or("");
+    let marker = "/releases/tag/";
+    let idx = location.find(marker)?;
+    let tag = location[idx + marker.len()..].trim_end_matches('/');
+    if tag.is_empty() || tag.contains('/') {
+        return None;
+    }
+    Some(tag.to_string())
+}
+
+/// 按发布约定由标签生成 Release 信息（安装包名 `PDM-tools-<version>-win-x64.msi`）。
+pub fn release_info_from_tag(tag: &str) -> Result<ReleaseInfo, String> {
+    let tag = tag.trim();
+    let version = tag
         .trim_start_matches(|c: char| c == 'v' || c == 'V')
         .to_string();
     if parse_version(&version).is_none() {
-        return Err(format!("GitHub Release 版本号无效：{tag_name}"));
+        return Err(format!("GitHub Release 版本号无效：{tag}"));
     }
-
-    let assets = value
-        .get("assets")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let mut candidates: Vec<(String, String)> = Vec::new();
-    for asset in assets {
-        let name = asset.get("name").and_then(Value::as_str).unwrap_or("").trim();
-        let url = asset
-            .get("browser_download_url")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        if name.is_empty() || url.is_empty() {
-            continue;
-        }
-        if !url.starts_with("https://") && !url.starts_with("http://") {
-            continue;
-        }
-        candidates.push((name.to_string(), url.to_string()));
-    }
-    let choose = |pred: &dyn Fn(&str) -> bool| -> Option<(String, String)> {
-        candidates.iter().find(|(n, _)| pred(n)).cloned()
-    };
-    let selected = choose(&|n| n.eq_ignore_ascii_case("PDM tools.msi"))
-        .or_else(|| choose(&|n| n.to_ascii_lowercase().ends_with(".msi")))
-        .ok_or_else(|| format!("最新 Release {tag_name} 未找到 MSI 安装包"))?;
-
-    let html_url = value
-        .get("html_url")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+    let asset_name = format!("PDM-tools-{version}-win-x64.msi");
+    let download_url = format!(
+        "https://github.com/{GITHUB_REPO}/releases/download/{tag}/{asset_name}"
+    );
+    let html_url = format!("https://github.com/{GITHUB_REPO}/releases/tag/{tag}");
     Ok(ReleaseInfo {
-        tag_name,
+        tag_name: tag.to_string(),
         version,
-        asset_name: selected.0,
-        download_url: selected.1,
+        asset_name,
+        download_url,
         html_url,
     })
 }
 
 /// 获取 GitHub 最新正式 Release 信息。
 pub fn fetch_latest_release() -> Result<ReleaseInfo, String> {
-    fetch_latest_release_with_timeouts(
-        Duration::from_secs(6),
-        Duration::from_secs(12),
-    )
+    fetch_latest_release_with_timeouts(Duration::from_secs(8), Duration::from_secs(20))
 }
 
 /// 按指定连接/总超时获取 GitHub 最新正式 Release 信息。
@@ -145,17 +129,22 @@ pub fn fetch_latest_release_with_timeouts(
     connect: Duration,
     total: Duration,
 ) -> Result<ReleaseInfo, String> {
-    let url = latest_release_api_url();
-    let response = api_agent_with_timeouts(connect, total)
+    let url = latest_release_page_url();
+    let response = lookup_agent_with_timeouts(connect, total)?
         .get(&url)
-        .set("Accept", "application/vnd.github+json")
-        .set("X-GitHub-Api-Version", "2022-11-28")
+        .set("Accept", "text/html,application/xhtml+xml")
         .call()
         .map_err(|e| http_error("获取 GitHub 最新版本", e))?;
-    let text = response
-        .into_string()
-        .map_err(|e| format!("读取 GitHub Release 数据失败：{e}"))?;
-    parse_latest_release(&text)
+    let status = response.status();
+    if !(300..=399).contains(&status) {
+        return Err(format!(
+            "获取 GitHub 最新版本失败：HTTP {status}（预期重定向到最新 Release 页面）"
+        ));
+    }
+    let location = response.header("Location").unwrap_or("").to_string();
+    let tag = parse_tag_from_release_location(&location)
+        .ok_or_else(|| format!("无法从 GitHub 重定向地址解析版本号：{location}"))?;
+    release_info_from_tag(&tag)
 }
 
 /// 查询是否有比 `current_version` 更新的正式版本；无更新返回 `Ok(None)`。
@@ -212,7 +201,7 @@ where
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建下载目录失败：{e}"))?;
     }
-    let response = download_agent()
+    let response = download_agent()?
         .get(&release.download_url)
         .call()
         .map_err(|e| http_error("下载安装包", e))?;
@@ -282,54 +271,48 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
-    fn sample_release(tag: &str, assets: &str) -> String {
-        format!(
-            r#"{{
-                "tag_name": "{tag}",
-                "html_url": "https://github.com/BeginnerWu/PDM.Tools.Rust/releases/tag/{tag}",
-                "assets": {assets}
-            }}"#
-        )
+    #[test]
+    fn parses_tag_from_release_redirect_location() {
+        assert_eq!(
+            parse_tag_from_release_location(
+                "https://github.com/BeginnerWu/PDM.Tools.Rust/releases/tag/v1.2.3"
+            ),
+            Some("v1.2.3".to_string())
+        );
+        assert_eq!(
+            parse_tag_from_release_location("/BeginnerWu/PDM.Tools.Rust/releases/tag/v1.2.3?x=1"),
+            Some("v1.2.3".to_string())
+        );
+        assert_eq!(
+            parse_tag_from_release_location("https://github.com/BeginnerWu/PDM.Tools.Rust/releases"),
+            None
+        );
+        assert_eq!(parse_tag_from_release_location(""), None);
     }
 
     #[test]
-    fn parses_release_and_prefers_named_msi() {
-        let json = sample_release(
-            "v1.2.3",
-            r#"[
-                {"name":"PDM-tools-1.2.3-win-x64-portable.zip","browser_download_url":"https://example.com/portable.zip"},
-                {"name":"PDM tools.msi","browser_download_url":"https://example.com/PDM%20tools.msi"},
-                {"name":"other.msi","browser_download_url":"https://example.com/other.msi"}
-            ]"#,
-        );
-        let info = parse_latest_release(&json).unwrap();
+    fn builds_release_info_and_download_url_from_tag() {
+        let info = release_info_from_tag("v1.2.3").unwrap();
         assert_eq!(info.tag_name, "v1.2.3");
         assert_eq!(info.version, "1.2.3");
-        assert_eq!(info.asset_name, "PDM tools.msi");
-        assert_eq!(info.download_url, "https://example.com/PDM%20tools.msi");
-        assert!(info.html_url.ends_with("/releases/tag/v1.2.3"));
-    }
-
-    #[test]
-    fn falls_back_to_any_msi_asset() {
-        let json = sample_release(
-            "1.4.0",
-            r#"[{"name":"Setup-1.4.0.MSI","browser_download_url":"https://example.com/setup.msi"}]"#,
+        assert_eq!(info.asset_name, "PDM-tools-1.2.3-win-x64.msi");
+        assert_eq!(
+            info.download_url,
+            "https://github.com/BeginnerWu/PDM.Tools.Rust/releases/download/v1.2.3/PDM-tools-1.2.3-win-x64.msi"
         );
-        let info = parse_latest_release(&json).unwrap();
-        assert_eq!(info.version, "1.4.0");
-        assert_eq!(info.asset_name, "Setup-1.4.0.MSI");
+        assert_eq!(
+            info.html_url,
+            "https://github.com/BeginnerWu/PDM.Tools.Rust/releases/tag/v1.2.3"
+        );
+        let plain = release_info_from_tag("1.4.0").unwrap();
+        assert_eq!(plain.version, "1.4.0");
+        assert_eq!(plain.asset_name, "PDM-tools-1.4.0-win-x64.msi");
     }
 
     #[test]
-    fn rejects_invalid_or_incomplete_release() {
-        assert!(parse_latest_release("not json").is_err());
-        assert!(parse_latest_release(&sample_release("bad-tag", "[]")).is_err());
-        let no_msi = parse_latest_release(&sample_release(
-            "v1.0.0",
-            r#"[{"name":"portable.zip","browser_download_url":"https://example.com/a.zip"}]"#,
-        ));
-        assert!(no_msi.is_err());
+    fn rejects_invalid_tag_and_asset_names() {
+        assert!(release_info_from_tag("bad-tag").is_err());
+        assert!(release_info_from_tag("").is_err());
         assert!(validate_asset_name("PDM tools.msi").is_ok());
         for bad in ["", "../a.msi", "a/b.msi", "a\\b.msi", "x\n.msi"] {
             assert!(validate_asset_name(bad).is_err());

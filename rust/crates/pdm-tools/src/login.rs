@@ -380,7 +380,8 @@ fn start_init(st: &mut LoginState) {
 }
 
 /// 点击登录且本地凭据校验通过后，后台检查 GitHub 最新 Release。
-/// 使用更短的超时（连接 3s / 总 5s）：超时、失败一律按“无更新”继续登录，不能卡住登录流程。
+/// 使用较短超时（连接 5s / 总 10s，考虑跨境访问 github.com 首次握手可能需 5s 左右）；
+/// 超时、失败一律按“无更新”继续登录，不能卡住登录流程。
 fn start_update_check(st: &mut LoginState) {
     let queue = st.queue.clone();
     let hwnd_raw = st.hwnd.0 as usize;
@@ -388,8 +389,8 @@ fn start_update_check(st: &mut LoginState) {
         let local = pdm_core::version::current_version();
         let result = pdm_core::github::check_for_update_with_timeouts(
             &local,
-            std::time::Duration::from_secs(3),
             std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(10),
         );
         match &result {
             Ok(Some(rel)) => pdm_automation::trace(&format!(

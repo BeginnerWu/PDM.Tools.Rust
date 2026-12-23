@@ -158,19 +158,23 @@ cd rust
 - **登录与版本校验**：登录窗初始化时通过一次 SFTP 连接读取 `users.json`、`setting.dat`（不再读取
   `update/ver.dat`）；服务器地址首次为空并显示占位提示，输入后保存到 `config.dat` 供下次直接回填引用；
   「记住密码」只回填账号密码，**不再自动登录**，需手动点击“确定”。
-  点击“确定”后先用已加载的用户列表做本地凭据校验；校验通过才在后台请求 GitHub API
-  `https://api.github.com/repos/BeginnerWu/PDM.Tools.Rust/releases/latest`（连接超时 3s / 总超时 5s，期间标题显示
-  “正在检测版本更新…”并禁用登录按钮）。若最新 Release 版本（`tag_name` 去掉前缀 `v`）高于当前程序版本
-  （`APP_VERSION`），弹窗询问是否立即更新：用户确认后启动 `PDMUpdateManager.exe <主程序路径>` 并退出主程序；
-  选择暂不更新、无更新或检查失败/超时（失败仅写入 `PDM_TRACE` 日志，不弹错误框）均继续正常登录。
-- **升级程序**：支持 `PDMUpdateManager.exe <InstallerPath> <MainExePath>`（两参数）；或
-  `PDMUpdateManager.exe <MainExePath>`（单参数，主程序调用）：先在自身目录 `update_temp\*.msi` 查找缓存安装包，
-  没有则调用 GitHub API 获取最新 Release，选择 `.msi` 资产（优先 `PDM tools.msi`，否则任意 `.msi`）并从
-  `browser_download_url` 流式下载到 `update_temp`（显示进度，先写 `.part` 并校验长度后重命名），
-  再关闭主程序并用 `msiexec /i ... /quiet /norestart TARGETDIR=... INSTALLFOLDER=... /L*V ...`（`runas` 提权）安装，
-  失败后用 `/passive` 重试（同样传 `TARGETDIR` 与 `INSTALLFOLDER`）；错误码 1607/1603/1602 提示；安装成功清理
-  安装包与 `%TEMP%\temp_updates` 并重启主程序。安装日志超过 20000 字符时消息框只显示前 20000 字符
-  （完整日志仍写入 `msi_install.log` 与 `updater_error.log`），安装过程在后台线程执行，进度条不冻结。
+  点击“确定”后先用已加载的用户列表做本地凭据校验；校验通过才在后台检查 GitHub 最新版本：请求网页版
+  `https://github.com/BeginnerWu/PDM.Tools.Rust/releases/latest`（302 跳转，从其 `Location` 解析标签，不依赖
+  `api.github.com`，避免匿名 API 限流及部分网络下 API 被重定向导致 404；HTTPS 显式使用系统 native-tls 连接器；
+  连接超时 5s / 总超时 10s，期间标题显示“正在检测版本更新…”并禁用登录按钮）。若最新 Release 版本
+  （`tag_name` 去掉前缀 `v`）高于当前程序版本（`APP_VERSION`），弹窗询问是否立即更新：用户确认后启动
+  `PDMUpdateManager.exe <主程序路径>` 并退出主程序；选择暂不更新、无更新或检查失败/超时（失败仅写入
+  `PDM_TRACE` 日志，不弹错误框）均继续正常登录。
+- **升级程序**：支持 `PDMUpdateManager.exe <InstallerPath> <MainExePath>`（两参数）；
+  `PDMUpdateManager.exe <MainExePath>`（单参数，主程序调用）；或无参数（手动双击，自动从注册表/同目录推断主程序路径）：
+  先在 `update_temp\*.msi` 查找缓存安装包，没有则通过网页版 releases/latest 解析最新标签并按发布约定
+  `PDM-tools-<version>-win-x64.msi` 直链流式下载到 `update_temp`（目录不可写时回退 `%LOCALAPPDATA%\PDM tools\update_temp`；
+  显示进度，先写 `.part` 并校验长度后重命名），再关闭主程序并用
+  `msiexec /i ... /quiet /norestart TARGETDIR=... INSTALLFOLDER=... /L*V ...`（`runas` 提权）安装；
+  目标目录优先取注册表 `InstallPath`，便携版未注册时回退到主程序所在目录；失败后用 `/passive` 重试（同样传
+  `TARGETDIR` 与 `INSTALLFOLDER`）；错误码 1607/1603/1602 提示；安装成功清理安装包与 `update_temp` 并重启主程序。
+  安装日志超过 20000 字符时消息框只显示前 20000 字符（完整日志仍写入 `msi_install.log` 与 `updater_error.log`），
+  安装过程在后台线程执行，进度条不冻结。
 - **VersionPublisher**：在原有参数之外新增 `-msi <路径>`：指定后先上传安装包到
   `{dir}/update/<文件名>`（10 分钟超时，适配较大安装包），成功后再上传 `ver.dat`，内容为
   `{version}\n<安装包文件名>`；未指定 `-msi` 时行为与原版一致（只写 `ver.dat`，第二行固定 `PDM tools.msi`）。
@@ -197,7 +201,7 @@ cd rust
   （MSI 已通过 WiX ICE 校验及 `msiexec /a` 解包校验）；客户端从公开仓库自动检查更新/下载/安装建议在本机
   安装旧版后再做一次真实联网验证（解析、版本比较与下载校验已有单元测试覆盖）。
 - 客户端从 GitHub 检查更新要求仓库为**公开仓库**（当前发布仓库 `BeginnerWu/PDM.Tools.Rust`）；若为私有仓库，
-  API 会返回 404，程序会静默跳过更新检查（仅写入 `PDM_TRACE` 日志）。
+  `/releases/latest` 会跳转到登录页、无法解析标签，程序会静默跳过更新检查（仅写入 `PDM_TRACE` 日志）。
 - 仓库源码、Actions 构建产物、MSI 与便携 zip 均**不包含 `server_creds.bin`**（已由 `.gitignore` 忽略）；
   程序运行所需凭据需自行放在可执行文件同目录。
 - 若「代码量降低 30%」是硬指标，需要改用更高层的界面库或允许压缩非业务代码（如移除示例/测试、

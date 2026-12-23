@@ -54,6 +54,8 @@ russh = "0.45.0"
 russh-sftp = "2.0.5"
 tokio = { version = "1.40", features = ["rt", "rt-multi-thread", "net", "time", "macros", "io-util"] }
 ureq = { version = "2", default-features = false, features = ["native-tls", "json"] }
+# ureq 启用 native-tls 但未启用默认 rustls 时，必须在每个 AgentBuilder 上显式传入 TlsConnector
+native-tls = "0.2"
 
 [profile.release]
 opt-level = 3

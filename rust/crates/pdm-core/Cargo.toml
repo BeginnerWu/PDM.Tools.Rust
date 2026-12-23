@@ -19,3 +19,4 @@ russh = { workspace = true }
 russh-sftp = { workspace = true }
 tokio = { workspace = true }
 ureq = { workspace = true }
+native-tls = { workspace = true }

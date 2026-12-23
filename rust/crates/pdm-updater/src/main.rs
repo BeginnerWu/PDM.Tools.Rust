@@ -3,7 +3,8 @@
 //! 用法：
 //! - `PDMUpdateManager.exe <InstallerPath> <MainExePath>`：按指定安装包升级；
 //! - `PDMUpdateManager.exe <MainExePath>`：未缓存安装包时自动从 GitHub 最新 Release 下载；
-//! - 无参数：扫描自身目录下 `update_temp\*.msi`。
+//! - 无参数（手动双击）：先扫描 `update_temp\*.msi`，没有缓存时同样自动从 GitHub 下载最新安装包，
+//!   并尝试从注册表/同目录推断主程序路径。
 //!
 //! 流程与原版一致：关闭主程序 → 以管理员身份调用 msiexec 静默安装（失败后
 //! 改用 `/passive` 重试）→ 清理安装包与临时目录 → 重启主程序。
@@ -102,6 +103,48 @@ fn find_temp_msi(dir: &Path) -> Result<Option<PathBuf>, String> {
     }
 }
 
+/// 尝试推断主程序 exe 路径：优先注册表记录的安装目录，其次更新器同目录。
+fn infer_main_exe_path() -> String {
+    if let Some(dir) = get_previous_install_path() {
+        let p = Path::new(&dir).join("PDM tools.exe");
+        if p.is_file() {
+            return p.to_string_lossy().to_string();
+        }
+    }
+    let p = startup_dir().join("PDM tools.exe");
+    if p.is_file() {
+        return p.to_string_lossy().to_string();
+    }
+    String::new()
+}
+
+fn dir_writable(dir: &Path) -> bool {
+    let probe = dir.join(".pdm_write_test");
+    match OpenOptions::new().create(true).write(true).open(&probe) {
+        Ok(_) => {
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// 下载缓存目录：优先更新器同目录 `update_temp`；安装目录不可写时回退到
+/// `%LOCALAPPDATA%\PDM tools\update_temp`（避免受限目录无法创建安装包）。
+fn update_temp_dir() -> PathBuf {
+    let primary = startup_dir().join("update_temp");
+    if fs::create_dir_all(&primary).is_ok() && dir_writable(&primary) {
+        return primary;
+    }
+    let fallback = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("PDM tools")
+        .join("update_temp");
+    let _ = fs::create_dir_all(&fallback);
+    fallback
+}
+
 fn parse_arguments(args: &[String]) -> Option<UpdaterConfig> {
     let mut config = UpdaterConfig::default();
     if args.len() >= 2 {
@@ -118,23 +161,21 @@ fn parse_arguments(args: &[String]) -> Option<UpdaterConfig> {
         return Some(config);
     }
 
-    // 单参数（主程序调用时传入 `<MainExePath>`）：
-    // 先在 update_temp 下查找已有安装包；单参数且没有缓存时，随后由工作线程从
+    // 单参数（主程序调用时传入 `<MainExePath>`）或无参数（手动双击）：
+    // 先在 update_temp 下查找已有安装包；没有缓存时，随后由工作线程从
     // GitHub 最新 Release 下载 `.msi` 安装包。
-    let temp_updates_dir = startup_dir().join("update_temp");
     if args.len() == 1 {
         config.main_exe_path = args[0].clone();
+    } else {
+        config.main_exe_path = infer_main_exe_path();
     }
+    let temp_updates_dir = update_temp_dir();
     match find_temp_msi(&temp_updates_dir) {
         Ok(Some(p)) => {
             config.installer_path = p.to_string_lossy().to_string();
             Some(config)
         }
-        Ok(None) if args.len() == 1 => Some(config),
-        Ok(None) => {
-            msg_error(None, "update_temp下未找到msi文件！", "错误");
-            None
-        }
+        Ok(None) => Some(config),
         Err(msg) => {
             msg_error(None, &msg, "错误");
             None
@@ -460,16 +501,37 @@ fn install_update(config: &UpdaterConfig) -> bool {
     let log_path = install_dir.join("msi_install.log");
     let log_path_str = log_path.to_string_lossy().to_string();
 
-    let Some(previous_path) = get_previous_install_path() else {
-        let error_msg = "无法读取安装路径，升级失败！\n\n可能的原因：\n1. 程序未正确安装\n2. 注册表信息丢失\n3. 权限不足";
-        append_log(
-            &temp_path("updater_error.log"),
-            &format!("{}: {}\n", now_text(), error_msg),
-        );
-        return false;
+    // 目标目录优先用注册表记录的安装路径；便携版/未注册安装没有该键时，
+    // 回退到主程序所在目录（由主程序传入的 MainExePath 推断），保证便携目录也能升级。
+    let target_dir_owned = match get_previous_install_path() {
+        Some(p) => p,
+        None => {
+            let fallback = Path::new(&config.main_exe_path)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+                .map(|p| p.to_string_lossy().to_string());
+            match fallback {
+                Some(dir) => {
+                    debug_log(&format!(
+                        "{}: No install path in registry, fallback to main exe dir: {}\n",
+                        now_text(),
+                        dir
+                    ));
+                    dir
+                }
+                None => {
+                    let error_msg = "无法读取安装路径，升级失败！\n\n可能的原因：\n1. 程序未正确安装\n2. 注册表信息丢失\n3. 权限不足";
+                    append_log(
+                        &temp_path("updater_error.log"),
+                        &format!("{}: {}\n", now_text(), error_msg),
+                    );
+                    return false;
+                }
+            }
+        }
     };
 
-    let target_dir = previous_path.trim_end_matches(['\\', '/']);
+    let target_dir = target_dir_owned.trim_end_matches(['\\', '/']);
     // 同时传入 TARGETDIR 与 INSTALLFOLDER：新版 WiX 安装包通过 INSTALLFOLDER 定位原安装目录，
     // TARGETDIR 保留用于兼容旧版安装包。
     let arguments = format!(
@@ -549,9 +611,13 @@ fn cleanup_temp_files(installer_path: &str) {
             let _ = fs::remove_file(p);
         }
     }
-    let temp_dir = temp_path(TEMP_DOWNLOAD_FOLDER);
+    let temp_dir = update_temp_dir();
     if temp_dir.exists() {
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+    let legacy_temp_dir = temp_path(TEMP_DOWNLOAD_FOLDER);
+    if legacy_temp_dir.exists() {
+        let _ = fs::remove_dir_all(&legacy_temp_dir);
     }
 }
 
@@ -626,7 +692,7 @@ fn download_installer(shared: &Shared) -> Result<String, String> {
         .map_err(|e| format!("获取最新版本失败：{e}"))?;
     pdm_core::github::validate_asset_name(&release.asset_name)?;
 
-    let dir = startup_dir().join("update_temp");
+    let dir = update_temp_dir();
     fs::create_dir_all(&dir).map_err(|e| format!("创建临时目录失败：{e}"))?;
     let local = dir.join(&release.asset_name);
 
