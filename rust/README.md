@@ -66,7 +66,7 @@ cargo build --release --workspace
   时间戳服务不可用时回退为不带时间戳），发布前逐个校验签名，缺签名会直接失败。公钥证书位于
   `rust/certs/PDM-tools-code-signing.cer`。
   - 本机信任（消除自己电脑的“未知发布者”提示，无需管理员权限）：
-    `pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\trust-signing-cert.ps1`
+    `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\trust-signing-cert.ps1`
     （把公钥证书导入当前用户的 `Root` 与 `TrustedPublisher` 存储）。
   - 其他未导入该证书的电脑仍会显示未知发布者/SmartScreen 提示（自签名证书的固有限制）。
   - 本地签名构建：设置环境变量 `PDM_SIGN_PFX_PATH`（PFX 路径）与 `PDM_SIGN_PFX_PASSWORD` 后运行
