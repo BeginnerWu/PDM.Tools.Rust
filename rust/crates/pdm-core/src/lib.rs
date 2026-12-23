@@ -17,7 +17,7 @@ pub const APP_NAME: &str = "PDM tools";
 /// 默认远程根目录。
 pub const DEFAULT_REMOTE_DIR: &str = "/data/PDMtools";
 /// 程序版本（与 Cargo.toml、GitHub Release 标签一致；标签形如 `v1.0.0`）。
-pub const APP_VERSION: &str = "1.0.1";
+pub const APP_VERSION: &str = "1.0.2";
 
 /// 去掉 `http://` / `https://` 前缀与末尾斜杠，得到 SFTP 主机名。
 pub fn normalize_host(input: &str) -> String {
