@@ -123,6 +123,9 @@ jobs:
           "sha=$(git rev-parse HEAD)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Run tests, release build and generate MSI
+        env:
+          PDM_SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
+          PDM_SIGN_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD }}
         run: |
           pwsh -NoProfile -ExecutionPolicy Bypass -File .\package-release.ps1 -NoUpload
           if ($LASTEXITCODE -ne 0) {
@@ -141,6 +144,20 @@ jobs:
             throw "安装包大小异常：$msiSize 字节"
           }
           Write-Host ("MSI OK: {0} ({1:N2} MB)" -f $msi, ($msiSize / 1MB))
+
+          # 发布前强制校验所有可执行文件、COM DLL 与 MSI 均带有效签名
+          $signed = @("PDM tools.exe", "pdm_com.dll", "PDMUpdateManager.exe", "VersionPublisher.exe", "PDM tools.msi")
+          foreach ($name in $signed) {
+            $p = Join-Path $stage $name
+            $sig = Get-AuthenticodeSignature -LiteralPath $p
+            if (-not $sig.SignerCertificate) {
+              throw "文件未签名：$p"
+            }
+            if ($sig.SignerCertificate.Subject -notlike "CN=BeginnerWu*") {
+              throw "签名证书异常：$p -> $($sig.SignerCertificate.Subject)"
+            }
+            Write-Host ("Signed OK: {0} <- {1} [{2}] status={3}" -f $name, $sig.SignerCertificate.Subject, $sig.SignerCertificate.Thumbprint.Substring(0, 8), $sig.Status)
+          }
 
           $msiAsset = Join-Path $stage ("PDM-tools-{0}-win-x64.msi" -f "${{ steps.version.outputs.version }}")
           if (Test-Path -LiteralPath $msiAsset) {

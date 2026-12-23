@@ -32,6 +32,9 @@ rust/                              # Rust workspace（详细说明见 rust/READM
   `rust/package-release.ps1`、`rust/Cargo.toml`、`rust/Cargo.lock`，排除 `*.md`）时，工作流会读取已有最大
   `vX.Y.Z` 标签，将补丁号加一（首次发布为 `1.0.0`），
   回写版本号并提交回 `rust` 分支，然后构建 `PDM tools.msi` 与便携版 zip，创建新的 GitHub Release。
+- 构建时会自动对 4 个可执行文件/DLL 与 MSI 安装包做代码签名（自签名证书 `CN=BeginnerWu`，私钥存于
+  GitHub Actions Secrets）；其他电脑默认仍提示未知发布者，本机可运行
+  `rust/scripts/trust-signing-cert.ps1` 导入公钥证书（`rust/certs/PDM-tools-code-signing.cer`）消除提示。
 - 客户端启动后从 GitHub Release 检查新版本并下载安装包，详见 [rust/README.md](rust/README.md)。
   客户端不使用任何令牌访问 Release，因此仓库必须为 **Public**。
 - 仓库不包含 `server_creds.bin`（本机服务器凭据，已由 `.gitignore` 忽略）；请自行放到程序同目录，

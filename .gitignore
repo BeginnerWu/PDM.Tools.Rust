@@ -12,6 +12,11 @@ rust/installer/PDM.Installer/obj/
 server_creds.bin
 **/server_creds.bin
 
+# 代码签名私钥（严禁入库，仅存于 GitHub Actions Secrets / 本机安全位置）
+*.pfx
+*.p12
+*.pvk
+
 # IDE / 本地文件
 .vs/
 *.user

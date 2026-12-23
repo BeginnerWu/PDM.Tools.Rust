@@ -55,10 +55,23 @@ cargo build --release --workspace
   然后由工作流把改动提交回 `rust` 分支（提交信息 `chore: release vX.Y.Z [skip ci]`）。
   使用 `GITHUB_TOKEN` 推送不会再次触发工作流；任务带 `github.actor != 'github-actions[bot]'` 保护，
   并使用串行 concurrency，避免同一次推送产生重复发布。
-- **构建与校验**：调用 `package-release.ps1 -NoUpload`（单元测试 → release 构建 → 同步 `dist` → 生成
-  `PDM tools.msi`），并生成带版本号的安装包 `PDM-tools-<版本>-win-x64.msi` 与便携版
+- **构建与校验**：调用 `package-release.ps1 -NoUpload`（单元测试 → release 构建 → 同步 `dist` → 可选代码签名 →
+  生成 `PDM tools.msi` → 签名 MSI），并生成带版本号的安装包 `PDM-tools-<版本>-win-x64.msi` 与便携版
   `PDM-tools-<版本>-win-x64-portable.zip`，同时上传 Actions Artifact `PDM-tools-<版本>-win-x64`
   （含 MSI、4 个可执行文件/DLL、README、便携 zip）。
+- **代码签名**：工作流使用仓库 Secrets `WINDOWS_SIGN_PFX_BASE64` 与 `WINDOWS_SIGN_PFX_PASSWORD` 提供的
+  自签名代码签名证书（`CN=BeginnerWu`，有效期至 2036-12-20，指纹
+  `9BF6AF2498267B8A9C3AC1AE45EFB1F4CD3E7580`），在打包阶段自动给 `PDM tools.exe`、`pdm_com.dll`、
+  `PDMUpdateManager.exe`、`VersionPublisher.exe` 与 `PDM tools.msi` 签名（SHA256 + RFC3161 时间戳，
+  时间戳服务不可用时回退为不带时间戳），发布前逐个校验签名，缺签名会直接失败。公钥证书位于
+  `rust/certs/PDM-tools-code-signing.cer`。
+  - 本机信任（消除自己电脑的“未知发布者”提示，无需管理员权限）：
+    `pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\trust-signing-cert.ps1`
+    （把公钥证书导入当前用户的 `Root` 与 `TrustedPublisher` 存储）。
+  - 其他未导入该证书的电脑仍会显示未知发布者/SmartScreen 提示（自签名证书的固有限制）。
+  - 本地签名构建：设置环境变量 `PDM_SIGN_PFX_PATH`（PFX 路径）与 `PDM_SIGN_PFX_PASSWORD` 后运行
+    `package-release.ps1`；不设置则跳过签名。私钥 PFX 仅保存在 GitHub Secrets，`.gitignore` 已忽略
+    `*.pfx`/`*.p12`/`*.pvk`。
 - **GitHub Release**：每次运行都会创建一个新的 Release，标签与名称均为 `vX.Y.Z`，附带
   `PDM-tools-<版本>-win-x64.msi` 与 `PDM-tools-<版本>-win-x64-portable.zip`；标签指向本次版本提交
   （`target_commitish`），自动生成 Release Notes。
