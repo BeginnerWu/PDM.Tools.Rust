@@ -8,7 +8,7 @@
     <Configurations>Debug;Release</Configurations>
     <OutputName>PDM tools</OutputName>
     <Name>PDM tools</Name>
-    <ProductVersion Condition="'$(ProductVersion)' == ''">1.0.6.0</ProductVersion>
+    <ProductVersion Condition="'$(ProductVersion)' == ''">1.0.7.0</ProductVersion>
     <StageDir Condition="'$(StageDir)' == ''">$(MSBuildProjectDirectory)\..\..\..\dist\PDM tools (Rust)</StageDir>
     <AppIcon Condition="'$(AppIcon)' == ''">$(MSBuildProjectDirectory)\..\..\crates\pdm-tools\resources\app.ico</AppIcon>
     <SignCertPath Condition="'$(SignCertPath)' == ''">$(MSBuildProjectDirectory)\..\..\certs\PDM-tools-code-signing.cer</SignCertPath>
