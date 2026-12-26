@@ -1,6 +1,13 @@
 # Rust 构建产物
 rust/target/
 
+# Cloudflare Worker 本地依赖、状态与本地密钥（严禁入库）
+rust/gateway/worker/node_modules/
+rust/gateway/worker/.wrangler/
+rust/gateway/worker/.dev.vars
+rust/gateway/worker/.dev.vars.*
+node_modules/
+
 # 打包输出
 dist/
 
@@ -21,3 +28,4 @@ server_creds.bin
 .vs/
 *.user
 *.suo
+*.miora

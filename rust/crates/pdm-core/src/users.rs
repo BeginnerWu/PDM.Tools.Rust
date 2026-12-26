@@ -13,14 +13,23 @@ pub struct UsersProvider {
     loaded: bool,
 }
 
-/// 解析 `users.json` 原始字节（允许 BOM / 空文件）。
+/// 解析 `users.json` 原始字节（允许 BOM / 空文件 / 末尾残留旧内容）。
+///
+/// 旧版 SFTP 写入使用 `SftpSession::write`（只有 WRITE 标志、不截断），新内容比旧文件短时
+/// 会在末尾留下旧 JSON 残片，导致出现 “trailing characters”。这里按 JSON 流只读取第一个
+/// 完整数组：该数组就是最近一次写入的有效数据；保存后会以截断方式重写成规范文件。
 pub fn parse_users(data: &[u8]) -> Result<Vec<UserInfo>, String> {
     let text = String::from_utf8_lossy(data);
     let text = text.trim_start_matches('\u{feff}').trim();
     if text.is_empty() {
         return Ok(Vec::new());
     }
-    serde_json::from_str(text).map_err(|e| format!("解析用户数据失败：{e}"))
+    let mut stream = serde_json::Deserializer::from_str(text).into_iter::<Vec<UserInfo>>();
+    match stream.next() {
+        Some(Ok(list)) => Ok(list),
+        Some(Err(e)) => Err(format!("解析用户数据失败：{e}")),
+        None => Ok(Vec::new()),
+    }
 }
 
 fn users_path(base_dir: &str) -> String {
@@ -210,6 +219,17 @@ mod tests {
         let list = p.load(&fs, "/data/PDMtools", false).unwrap();
         assert!(list.is_empty());
         assert_eq!(fs.download("/data/PDMtools/users.json").unwrap().unwrap(), b"[]");
+    }
+
+    #[test]
+    fn ignores_trailing_residue_from_untruncated_write() {
+        let fs = MemoryFs::new();
+        seed_users(&fs);
+        let raw = String::from_utf8(fs.download("/data/PDMtools/users.json").unwrap().unwrap()).unwrap();
+        let dirty = format!("{raw}\n]\n  {{\"Username\":\"ghost\"}}\n]");
+        let list = parse_users(dirty.as_bytes()).unwrap();
+        assert!(list.iter().any(|u| u.Username == "admin"));
+        assert!(!list.iter().any(|u| u.Username == "ghost"));
     }
 
     #[test]

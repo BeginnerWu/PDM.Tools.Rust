@@ -1,10 +1,8 @@
-//! 更改密码窗体（对应原版 Form5）：校验原密码（3 次失败永久锁定）→ 校验新密码 → 远程更新（保留原 salt）。
+//! 更改密码窗体：向鉴权服务提交 用户名 + 原密码 + 新密码（`pdm_core::gateway::change_password`）。
+//! 原密码错误次数由服务端累计，连续 3 次错误账号永久锁定，需管理员在 PDMsetting 中解锁。
 
 use crate::util::{font, set_ui_font};
-use pdm_core::crypto::hash_password;
-use pdm_core::models::UserInfo;
-use pdm_core::remote::SftpFs;
-use pdm_core::users::UsersProvider;
+use pdm_core::gateway::{self, GatewayError};
 use pdm_win::*;
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -15,6 +13,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, ES_AUTOHSCROLL, ES_CENTER, WS_EX_CLIENTEDGE, WS_TABSTOP,
 };
 
+#[allow(dead_code)]
 pub struct ChangeOutcome {
     pub changed: bool,
     pub locked: bool,
@@ -27,45 +26,37 @@ const ID_OLD: usize = 112;
 const ID_NEW1: usize = 113;
 const ID_NEW2: usize = 114;
 const ID_OK: usize = 115;
-const MAX_TRY: i32 = 3;
 
 enum Ev {
-    Locked,
-    Updated(Result<bool, String>),
+    Updated(Result<(), GatewayError>),
 }
 
 struct ChangeState {
     hwnd: HWND,
+    gateway_url: String,
     user_edit: HWND,
     old_edit: HWND,
     new1_edit: HWND,
     new2_edit: HWND,
     ok_btn: HWND,
-    users: Vec<UserInfo>,
-    fs: SftpFs,
-    base_dir: String,
     queue: Arc<Mutex<VecDeque<Ev>>>,
-    tries: i32,
     busy: bool,
     disabled: bool,
     changed: bool,
     locked: bool,
 }
 
-pub fn run(parent: HWND, username: &str, users: &[UserInfo], fs: SftpFs, base_dir: &str) -> ChangeOutcome {
+pub fn run(parent: HWND, gateway_url: &str, username: &str) -> ChangeOutcome {
     let _ = register_class(CLASS_NAME, Some(wndproc), default_icon(), dialog_brush(0));
     let state = Box::new(ChangeState {
         hwnd: HWND::default(),
+        gateway_url: gateway_url.trim().to_string(),
         user_edit: HWND::default(),
         old_edit: HWND::default(),
         new1_edit: HWND::default(),
         new2_edit: HWND::default(),
         ok_btn: HWND::default(),
-        users: users.to_vec(),
-        fs,
-        base_dir: base_dir.to_string(),
         queue: Arc::new(Mutex::new(VecDeque::new())),
-        tries: 0,
         busy: false,
         disabled: false,
         changed: false,
@@ -80,20 +71,15 @@ pub fn run(parent: HWND, username: &str, users: &[UserInfo], fs: SftpFs, base_di
     let st = unsafe { &mut *ptr };
     st.hwnd = hwnd;
     define_controls(st, username);
-    // 相对父窗口居中（对应 FormStartPosition.CenterParent）
     if !parent.0.is_null() {
-        let pr = client_rect(parent);
+        let mut prc = windows::Win32::Foundation::RECT::default();
         let mut wr = windows::Win32::Foundation::RECT::default();
         unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(parent, &mut prc);
             let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut wr);
         }
         let w = wr.right - wr.left;
         let h = wr.bottom - wr.top;
-        let mut prc = windows::Win32::Foundation::RECT::default();
-        unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(parent, &mut prc);
-        }
-        let _ = pr;
         let x = (prc.left + prc.right - w) / 2;
         let y = (prc.top + prc.bottom - h) / 2;
         unsafe {
@@ -104,7 +90,8 @@ pub fn run(parent: HWND, username: &str, users: &[UserInfo], fs: SftpFs, base_di
                 y,
                 0,
                 0,
-                windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
+                windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
+                    | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
             );
         }
     }
@@ -156,24 +143,6 @@ fn define_controls(st: &mut ChangeState, username: &str) {
     st.ok_btn = ok;
 }
 
-fn validate_local(users: &[UserInfo], username: &str, password: &str) -> Result<UserInfo, String> {
-    let uname = username.trim();
-    let Some(user) = users.iter().find(|u| u.Username.eq_ignore_ascii_case(uname)) else {
-        return Err("用户不存在".to_string());
-    };
-    if !user.IsActive {
-        return Err("用户已禁用".to_string());
-    }
-    if user.is_locked() {
-        return Err("用户账号已被永久锁定，请联系管理员解锁".to_string());
-    }
-    let hash = hash_password(password, user.Salt.as_str());
-    if !hash.eq_ignore_ascii_case(user.PasswordHash.trim()) {
-        return Err("用户名或密码错误".to_string());
-    }
-    Ok(user.clone())
-}
-
 fn click_ok(st: &mut ChangeState) {
     if st.busy || st.disabled {
         return;
@@ -182,27 +151,12 @@ fn click_ok(st: &mut ChangeState) {
     let old_pwd = get_text(st.old_edit);
     let new_pwd = get_text(st.new1_edit);
     let new_pwd2 = get_text(st.new2_edit);
-
-    let user = match validate_local(&st.users, &username, &old_pwd) {
-        Ok(u) => u,
-        Err(_) => {
-            st.tries += 1;
-            if st.tries >= MAX_TRY {
-                start_lock(st, username);
-            } else {
-                msg_warn(
-                    Some(st.hwnd),
-                    &format!("原密码错误！你还有 {} 次机会。", MAX_TRY - st.tries),
-                    "错误",
-                );
-            }
-            return;
-        }
-    };
-    if user.is_locked() {
-        message_box(Some(st.hwnd), "账号已被永久锁定，请联系管理员解锁。", "锁定", Buttons::Ok, Icon::Error, false);
-        st.disabled = true;
-        set_enabled(st.ok_btn, false);
+    if username.is_empty() {
+        msg_warn(Some(st.hwnd), "请输入用户名", "错误");
+        return;
+    }
+    if old_pwd.is_empty() {
+        msg_warn(Some(st.hwnd), "请输入原密码", "错误");
         return;
     }
     if new_pwd.trim().is_empty() || new_pwd2.trim().is_empty() {
@@ -213,40 +167,14 @@ fn click_ok(st: &mut ChangeState) {
         msg_warn(Some(st.hwnd), "两次密码输入不一致，请重新输入", "错误");
         return;
     }
-
-    // 远程更新（保留原 salt）
     st.busy = true;
-    let fs = st.fs.clone();
-    let base = st.base_dir.clone();
+    set_enabled(st.ok_btn, false);
+    let url = st.gateway_url.clone();
     let q = st.queue.clone();
     let hwnd_raw = st.hwnd.0 as usize;
-    let uid = user.Id;
-    let pwd = new_pwd;
     spawn(move || {
-        let mut provider = UsersProvider::new();
-        let res = provider
-            .load(&fs, &base, true)
-            .and_then(|_| provider.update_password(&fs, &base, uid, &pwd, true));
+        let res = gateway::change_password(&url, &username, &old_pwd, &new_pwd);
         q.lock().unwrap().push_back(Ev::Updated(res));
-        post_message_raw(hwnd_raw as isize, WM_APP_WORKER);
-    });
-}
-
-fn start_lock(st: &mut ChangeState, username: String) {
-    let Some(uid) = st.users.iter().find(|u| u.Username.eq_ignore_ascii_case(username.trim())).map(|u| u.Id) else {
-        return;
-    };
-    st.busy = true;
-    let fs = st.fs.clone();
-    let base = st.base_dir.clone();
-    let q = st.queue.clone();
-    let hwnd_raw = st.hwnd.0 as usize;
-    spawn(move || {
-        let mut provider = UsersProvider::new();
-        let _ = provider
-            .load(&fs, &base, true)
-            .and_then(|_| provider.lock_user(&fs, &base, uid, UserInfo::MAX_LOCK_UNTIL));
-        q.lock().unwrap().push_back(Ev::Locked);
         post_message_raw(hwnd_raw as isize, WM_APP_WORKER);
     });
 }
@@ -256,29 +184,37 @@ fn handle_events(st: &mut ChangeState) {
         let ev = { st.queue.lock().unwrap().pop_front() };
         let Some(ev) = ev else { break };
         match ev {
-            Ev::Locked => {
-                st.busy = false;
-                st.locked = true;
-                st.disabled = true;
-                set_enabled(st.ok_btn, false);
-                message_box(
-                    Some(st.hwnd),
-                    "账号已被永久锁定，请联系管理员解锁。",
-                    "锁定",
-                    Buttons::Ok,
-                    Icon::Error,
-                    false,
-                );
-            }
-            Ev::Updated(Ok(true)) => {
+            Ev::Updated(Ok(())) => {
                 st.busy = false;
                 msg_info(Some(st.hwnd), "密码修改成功！", "成功");
                 st.changed = true;
                 destroy_window(st.hwnd);
             }
-            Ev::Updated(_) => {
+            Ev::Updated(Err(e)) => {
                 st.busy = false;
-                msg_error(Some(st.hwnd), "密码修改失败，请重试。", "错误");
+                if e.is_locked() {
+                    st.disabled = true;
+                    st.locked = true;
+                    set_enabled(st.ok_btn, false);
+                    message_box(
+                        Some(st.hwnd),
+                        "账号已被永久锁定，请联系管理员解锁。",
+                        "锁定",
+                        Buttons::Ok,
+                        Icon::Error,
+                        false,
+                    );
+                } else if let Some(n) = e.remaining {
+                    set_enabled(st.ok_btn, true);
+                    msg_warn(
+                        Some(st.hwnd),
+                        &format!("原密码错误！你还有 {} 次机会。", n.max(0)),
+                        "错误",
+                    );
+                } else {
+                    set_enabled(st.ok_btn, true);
+                    msg_error(Some(st.hwnd), &format!("密码修改失败：{}", e.message), "错误");
+                }
             }
         }
     }

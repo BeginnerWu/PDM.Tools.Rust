@@ -1267,14 +1267,14 @@ dependencies = [
 
 [[package]]
 name = "pdm-automation"
-version = "1.0.5"
+version = "1.0.8"
 dependencies = [
  "windows",
 ]
 
 [[package]]
 name = "pdm-com"
-version = "1.0.5"
+version = "1.0.8"
 dependencies = [
  "calamine",
  "pdm-automation",
@@ -1285,7 +1285,7 @@ dependencies = [
 
 [[package]]
 name = "pdm-core"
-version = "1.0.5"
+version = "1.0.8"
 dependencies = [
  "aes",
  "async-trait",
@@ -1306,7 +1306,7 @@ dependencies = [
 
 [[package]]
 name = "pdm-tools"
-version = "1.0.5"
+version = "1.0.8"
 dependencies = [
  "pdm-automation",
  "pdm-core",
@@ -1316,7 +1316,7 @@ dependencies = [
 
 [[package]]
 name = "pdm-updater"
-version = "1.0.5"
+version = "1.0.8"
 dependencies = [
  "pdm-core",
  "pdm-win",
@@ -1325,14 +1325,14 @@ dependencies = [
 
 [[package]]
 name = "pdm-version-publisher"
-version = "1.0.5"
+version = "1.0.8"
 dependencies = [
  "pdm-core",
 ]
 
 [[package]]
 name = "pdm-win"
-version = "1.0.5"
+version = "1.0.8"
 dependencies = [
  "windows",
 ]

@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.7"
+version = "1.0.8"
 edition = "2021"
 authors = ["WuAdrian"]
 
@@ -53,7 +53,7 @@ calamine = "0.26.0"
 russh = "0.45.0"
 russh-sftp = "2.0.5"
 tokio = { version = "1.40", features = ["rt", "rt-multi-thread", "net", "time", "macros", "io-util"] }
-ureq = { version = "2", default-features = false, features = ["native-tls", "json"] }
+ureq = { version = "2", default-features = false, features = ["native-tls", "json", "proxy-from-env"] }
 # ureq 启用 native-tls 但未启用默认 rustls 时，必须在每个 AgentBuilder 上显式传入 TlsConnector
 native-tls = "0.2"
 

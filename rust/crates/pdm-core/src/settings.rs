@@ -16,8 +16,12 @@ fn attr_key(index: usize) -> String {
 }
 
 /// 解析 setting.dat：忽略空行、`#` 注释、历史 `api_base_url`/`token` 与未知键。
+///
+/// 同一 `attrNN` 多次出现时只取第一次（新内容在前），避免旧版 SFTP 未截断写入在文件
+/// 末尾残留的旧行覆盖当前设置。
 pub fn parse_settings(raw: &str) -> CustomAttrs {
     let mut attrs: CustomAttrs = Default::default();
+    let mut seen = [false; ATTR_COUNT];
     for line in raw.lines() {
         let line = line.trim().trim_start_matches('\u{feff}');
         if line.is_empty() || line.starts_with('#') {
@@ -29,7 +33,8 @@ pub fn parse_settings(raw: &str) -> CustomAttrs {
         let key = key.trim().to_ascii_lowercase();
         if let Some(num) = key.strip_prefix("attr") {
             if let Ok(idx) = num.parse::<usize>() {
-                if (1..=ATTR_COUNT).contains(&idx) {
+                if (1..=ATTR_COUNT).contains(&idx) && !seen[idx - 1] {
+                    seen[idx - 1] = true;
                     attrs[idx - 1] = value.trim().to_string();
                 }
             }
@@ -82,6 +87,14 @@ mod tests {
         assert_eq!(attrs[1], "零件图号");
         assert_eq!(attrs[9], "料品形态");
         assert_eq!(attrs[2], "");
+    }
+
+    #[test]
+    fn duplicate_keys_keep_first_occurrence() {
+        let raw = "attr01=新值\r\nattr02=新2\r\nattr01=旧残留\r\n";
+        let attrs = parse_settings(raw);
+        assert_eq!(attrs[0], "新值");
+        assert_eq!(attrs[1], "新2");
     }
 
     #[test]

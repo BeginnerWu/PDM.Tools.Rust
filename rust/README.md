@@ -10,7 +10,7 @@ COM ProgID/CLSID，主程序不依赖 .NET 运行时。
 | `pdm-core` | 库 | 用户/设置/配置/凭据、AES-256-CBC 与 DPAPI 加解密、SFTP（russh）、版本比较、旧版上传与 GitHub Release 检查/下载（ureq） |
 | `pdm-automation` | 库 | COM 客户端：`CLSIDFromProgID`/`CoCreateInstance`/`GetActiveObject` + IDispatch 晚绑定 |
 | `pdm-win` | 库 | 轻量 Win32 界面封装（窗口、控件、消息框、字体、DPI 缩放、工作线程投递等） |
-| `pdm-tools` | `pdm-tools.exe` | 主程序（登录 Form4、修改密码 Form5、主窗体 Form1、单实例唤醒、`--version-file-upload` 模式） |
+| `pdm-tools` | `pdm-tools.exe` | 分发客户端：登录（调用鉴权服务，不持 SFTP 凭据）、修改密码、主窗体 Form1、单实例唤醒、`--version-file-upload` 模式 |
 | `pdm-com` | `pdm_com.dll` | 7 个 COM 类（全部 CATIA/Excel 自动化逻辑），手写 IDispatch/IClassFactory，`HKCU\Software\Classes` 注册 |
 | `pdm-updater` | `PDMUpdateManager.exe` | 独立升级程序：从 GitHub 最新 Release 下载 MSI 并静默安装（对应原 UpdaterApp） |
 | `pdm-version-publisher` | `VersionPublisher.exe` | 版本发布命令行工具（可上传安装包并更新 ver.dat） |
@@ -18,13 +18,16 @@ COM ProgID/CLSID，主程序不依赖 .NET 运行时。
 | `package-release.ps1` | — | 本地一键脚本：测试 → 构建 → 生成 MSI（可选上传旧 SFTP ver.dat 渠道） |
 | `scripts/set-version.ps1` | — | 同步更新 Cargo.toml / APP_VERSION / app.rc / WiX 默认版本 |
 
+> 管理员工具 `pdm-setting.exe` 与鉴权服务（Cloudflare Worker）源码位于独立的**私有仓库**，不随本仓库分发，
+> 也不包含在客户端安装包/便携包中。客户端只通过 `https://pdm.wurunxiang.cloudns.be` 调用鉴权服务登录并取 setting attrs。
+
 ## 2. 构建
 
 环境：Rust stable（本机为 GNU 工具链 `x86_64-pc-windows-gnu`，需把 MSYS2 的 `ucrt64\bin` 放入 PATH 以便链接）：
 
 ```bash
 export PATH="/c/msys64/ucrt64/bin:$HOME/.cargo/bin:$PATH"
-cargo test --workspace          # 42 个单元测试
+cargo test --workspace          # 单元测试全部通过
 cargo build --release --workspace
 ```
 
