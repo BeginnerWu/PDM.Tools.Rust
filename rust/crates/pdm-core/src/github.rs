@@ -149,6 +149,13 @@ pub fn fetch_latest_release_with_timeouts(
     release_info_from_tag(&tag)
 }
 
+/// 归一化鉴权服务地址：允许用户只填域名（如 `pdm.example.com`）或带尾部 `/`、首尾空白，
+/// 统一补全 `https://` 并去掉末尾 `/`，避免后续拼接 `/api/version` 时得到相对 URL
+/// （ureq 会报 `Bad URL: RelativeUrlWithoutBase`）。
+fn normalize_gateway_base(gateway_base: &str) -> Result<String, String> {
+    crate::gateway::normalize_gateway_url(gateway_base).map_err(|e| format!("鉴权服务地址无效：{e}"))
+}
+
 /// 通过鉴权服务（Cloudflare Worker）查询 GitHub 最新 Release。
 ///
 /// 部分网络环境无法直连 github.com（连接超时、DNS 被固定到不可达 IP），但鉴权服务通常可达；
@@ -158,10 +165,7 @@ pub fn fetch_latest_release_via_gateway(
     connect: Duration,
     total: Duration,
 ) -> Result<ReleaseInfo, String> {
-    let base = gateway_base.trim().trim_end_matches('/');
-    if base.is_empty() {
-        return Err("未配置鉴权服务地址".to_string());
-    }
+    let base = normalize_gateway_base(gateway_base)?;
     let url = format!("{base}/api/version");
     let response = lookup_agent_with_timeouts(connect, total)?
         .get(&url)
@@ -289,10 +293,10 @@ where
     F: FnMut(u64, Option<u64>),
 {
     validate_asset_name(&release.asset_name)?;
-    let base = gateway_base.trim().trim_end_matches('/');
-    if base.is_empty() {
+    // 与版本检查一致：先归一化鉴权地址；未配置或地址非法时跳过中转，直接走 GitHub 直链。
+    let Ok(base) = normalize_gateway_base(gateway_base) else {
         return download_asset_from_url(&release.download_url, &release.asset_name, dest, progress);
-    }
+    };
     let encoded = release.asset_name.replace(' ', "%20");
     let gateway_url = format!("{base}/api/download/{encoded}");
     match download_asset_from_url(&gateway_url, &release.asset_name, dest, &mut progress) {
@@ -500,6 +504,24 @@ mod tests {
     }
 
     #[test]
+    fn normalizes_gateway_base_before_building_urls() {
+        assert_eq!(
+            normalize_gateway_base("pdm.wurunxiang.cloudns.be").unwrap(),
+            "https://pdm.wurunxiang.cloudns.be"
+        );
+        assert_eq!(
+            normalize_gateway_base("  https://pdm.wurunxiang.cloudns.be/  ").unwrap(),
+            "https://pdm.wurunxiang.cloudns.be"
+        );
+        assert_eq!(
+            normalize_gateway_base("http://127.0.0.1:8787/").unwrap(),
+            "http://127.0.0.1:8787"
+        );
+        assert!(normalize_gateway_base("   ").is_err());
+        assert!(normalize_gateway_base("bad host").is_err());
+    }
+
+    #[test]
     #[ignore = "需要网络：验证经鉴权服务 /api/version 检查更新可用"]
     fn check_for_update_auto_live() {
         let server = "https://pdm.wurunxiang.cloudns.be";
@@ -513,6 +535,21 @@ mod tests {
         let release = found.expect("1.0.8 应检测到更新版本");
         assert!(is_newer(&release.version, "1.0.8"));
         assert_eq!(release.asset_name, format!("PDM-tools-{}-win-x64.msi", release.version));
+    }
+
+    #[test]
+    #[ignore = "需要网络：验证不带 https:// 的域名也可经鉴权服务检查更新"]
+    fn check_for_update_auto_live_without_scheme() {
+        let server = "pdm.wurunxiang.cloudns.be";
+        let found = check_for_update_auto(
+            server,
+            "1.0.8",
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+        )
+        .expect("查询最新版本失败");
+        let release = found.expect("1.0.8 应检测到更新版本");
+        assert!(is_newer(&release.version, "1.0.8"));
     }
 
     #[test]
