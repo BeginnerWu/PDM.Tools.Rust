@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
 use std::fs;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -71,6 +73,161 @@ impl fmt::Display for GatewayError {
     }
 }
 
+/// 公共 DNS 兜底列表：系统 `getaddrinfo` 失败时（例如本机网卡同时配置了
+/// 114 与被污染返回 NXDOMAIN 的 8.8.8.8，竞速时拿到假应答 → os error 11001），
+/// 直接向这些服务器做一次 UDP A 记录查询。
+const FALLBACK_DNS_SERVERS: &[&str] = &["223.5.5.5:53", "114.114.114.114:53", "1.1.1.1:53"];
+
+/// ureq 自定义解析器：先走系统解析，失败或结果为空时用 UDP 公共 DNS 兜底。
+#[derive(Debug)]
+struct ResolverWithFallback;
+
+impl ureq::Resolver for ResolverWithFallback {
+    fn resolve(&self, netloc: &str) -> io::Result<Vec<SocketAddr>> {
+        if let Ok(list) = ToSocketAddrs::to_socket_addrs(netloc) {
+            let list: Vec<SocketAddr> = list.collect();
+            if !list.is_empty() {
+                return Ok(list);
+            }
+        }
+        fallback_resolve(netloc)
+    }
+}
+
+fn split_netloc(netloc: &str) -> Option<(&str, u16)> {
+    if let Some(rest) = netloc.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        let port = tail.strip_prefix(':')?.parse().ok()?;
+        return Some((host, port));
+    }
+    let (host, port) = netloc.rsplit_once(':')?;
+    if host.is_empty() || host.contains(':') {
+        return None;
+    }
+    Some((host, port.parse().ok()?))
+}
+
+fn fallback_resolve(netloc: &str) -> io::Result<Vec<SocketAddr>> {
+    let (host, port) = split_netloc(netloc)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("无效的地址：{netloc}")))?;
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let mut last_err: Option<io::Error> = None;
+    for server in FALLBACK_DNS_SERVERS {
+        match udp_query_a(host, server) {
+            Ok(ips) if !ips.is_empty() => {
+                return Ok(ips.into_iter().map(|ip| SocketAddr::new(IpAddr::V4(ip), port)).collect());
+            }
+            Ok(_) => last_err = Some(io::Error::new(io::ErrorKind::NotFound, format!("{server} 未返回 {host} 的 A 记录"))),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("无法解析主机名 {host}"))))
+}
+
+fn udp_query_a(host: &str, server: &str) -> io::Result<Vec<Ipv4Addr>> {
+    let id: u16 = rand::thread_rng().next_u32() as u16;
+    let query = build_dns_query(host, id)?;
+    let socket = UdpSocket::bind("0.0.0.0:0")?;
+    socket.set_read_timeout(Some(Duration::from_millis(2500)))?;
+    socket.set_write_timeout(Some(Duration::from_millis(1500)))?;
+    socket.send_to(&query, server)?;
+    let mut buf = [0u8; 1232];
+    let (n, _) = socket.recv_from(&mut buf)?;
+    parse_dns_a_response(&buf[..n], id)
+}
+
+fn build_dns_query(host: &str, id: u16) -> io::Result<Vec<u8>> {
+    let host = host.trim_end_matches('.');
+    if host.is_empty() || host.len() > 253 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "主机名长度不合法"));
+    }
+    let mut q = Vec::with_capacity(host.len() + 18);
+    q.extend_from_slice(&id.to_be_bytes());
+    q.extend_from_slice(&[0x01, 0x00]); // RD
+    q.extend_from_slice(&[0x00, 0x01, 0, 0, 0, 0, 0, 0]); // QDCOUNT=1
+    for label in host.split('.') {
+        let bytes = label.as_bytes();
+        if bytes.is_empty() || bytes.len() > 63 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "主机名标签长度不合法"));
+        }
+        q.push(bytes.len() as u8);
+        q.extend_from_slice(bytes);
+    }
+    q.push(0);
+    q.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]); // QTYPE A / QCLASS IN
+    Ok(q)
+}
+
+fn skip_dns_name(buf: &[u8], mut pos: usize) -> io::Result<usize> {
+    loop {
+        let len = *buf
+            .get(pos)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "DNS 名称越界"))?;
+        if len == 0 {
+            return Ok(pos + 1);
+        }
+        if len & 0xC0 == 0xC0 {
+            if pos + 1 >= buf.len() {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "DNS 指针越界"));
+            }
+            return Ok(pos + 2);
+        }
+        if len & 0xC0 != 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "DNS 名称标签非法"));
+        }
+        pos += 1 + len as usize;
+        if pos > buf.len() {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "DNS 名称越界"));
+        }
+    }
+}
+
+fn parse_dns_a_response(buf: &[u8], expect_id: u16) -> io::Result<Vec<Ipv4Addr>> {
+    if buf.len() < 12 {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "DNS 响应过短"));
+    }
+    let id = u16::from_be_bytes([buf[0], buf[1]]);
+    if id != expect_id {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "DNS 响应 ID 不匹配"));
+    }
+    let flags = u16::from_be_bytes([buf[2], buf[3]]);
+    let rcode = flags & 0x000F;
+    if rcode != 0 {
+        return Err(io::Error::new(io::ErrorKind::NotFound, format!("DNS 服务器返回错误码 {rcode}")));
+    }
+    let qd = u16::from_be_bytes([buf[4], buf[5]]) as usize;
+    let an = u16::from_be_bytes([buf[6], buf[7]]) as usize;
+    let mut pos = 12usize;
+    for _ in 0..qd {
+        pos = skip_dns_name(buf, pos)?;
+        pos += 4;
+        if pos > buf.len() {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "DNS 问题区越界"));
+        }
+    }
+    let mut out = Vec::new();
+    for _ in 0..an {
+        pos = skip_dns_name(buf, pos)?;
+        if pos + 10 > buf.len() {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "DNS 应答区越界"));
+        }
+        let rtype = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
+        let class = u16::from_be_bytes([buf[pos + 2], buf[pos + 3]]);
+        let rdlen = u16::from_be_bytes([buf[pos + 8], buf[pos + 9]]) as usize;
+        pos += 10;
+        if pos + rdlen > buf.len() {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "DNS 记录越界"));
+        }
+        if rtype == 1 && class == 1 && rdlen == 4 {
+            out.push(Ipv4Addr::new(buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]));
+        }
+        pos += rdlen;
+    }
+    Ok(out)
+}
+
 fn agent() -> Result<ureq::Agent, GatewayError> {
     let tls = native_tls::TlsConnector::new().map_err(|e| GatewayError::network(format!("初始化 TLS 失败：{e}")))?;
     let ua = format!("PDM-tools/{}", crate::APP_VERSION);
@@ -78,6 +235,7 @@ fn agent() -> Result<ureq::Agent, GatewayError> {
         .timeout_connect(Duration::from_secs(8))
         .timeout(Duration::from_secs(15))
         .user_agent(&ua)
+        .resolver(ResolverWithFallback)
         .tls_connector(Arc::new(tls))
         .build())
 }
@@ -442,6 +600,53 @@ mod tests {
     fn encodes_query_value() {
         assert_eq!(url_encode("jd003"), "jd003");
         assert_eq!(url_encode("a b&c"), "a%20b%26c");
+    }
+
+    #[test]
+    fn builds_dns_query_packet() {
+        let q = build_dns_query("a.b", 0x1234).unwrap();
+        assert_eq!(
+            q,
+            vec![
+                0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, b'a', 0x01, b'b', 0x00,
+                0x00, 0x01, 0x00, 0x01
+            ]
+        );
+        assert!(build_dns_query("", 1).is_err());
+        assert!(build_dns_query("a..b", 1).is_err());
+    }
+
+    #[test]
+    fn parses_dns_a_response_packet() {
+        let mut r = vec![0x12, 0x34, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00];
+        r.extend_from_slice(&[0x01, b'a', 0x01, b'b', 0x00, 0x00, 0x01, 0x00, 0x01]);
+        r.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04, 104, 21, 44, 26]);
+        let ips = parse_dns_a_response(&r, 0x1234).unwrap();
+        assert_eq!(ips, vec![Ipv4Addr::new(104, 21, 44, 26)]);
+        assert!(parse_dns_a_response(&r, 0x9999).is_err());
+        let mut nx = r.clone();
+        nx[3] = 0x83; // RCODE=3 NXDOMAIN
+        assert!(parse_dns_a_response(&nx, 0x1234).is_err());
+    }
+
+    #[test]
+    fn splits_netloc_host_and_port() {
+        assert_eq!(split_netloc("pdm.example.com:443"), Some(("pdm.example.com", 443)));
+        assert_eq!(split_netloc("[::1]:443"), Some(("::1", 443)));
+        assert_eq!(split_netloc("::1"), None);
+    }
+
+    #[test]
+    fn fallback_resolves_ip_literal_without_network() {
+        let addrs = fallback_resolve("127.0.0.1:443").unwrap();
+        assert_eq!(addrs, vec!["127.0.0.1:443".parse::<SocketAddr>().unwrap()]);
+    }
+
+    #[test]
+    #[ignore = "需要网络：手动验证 UDP 兜底解析可用"]
+    fn fallback_resolve_live() {
+        let addrs = fallback_resolve("pdm.wurunxiang.cloudns.be:443").unwrap();
+        assert!(!addrs.is_empty());
     }
 
     #[test]
