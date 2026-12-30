@@ -80,7 +80,7 @@ const FALLBACK_DNS_SERVERS: &[&str] = &["223.5.5.5:53", "114.114.114.114:53", "1
 
 /// ureq 自定义解析器：先走系统解析，失败或结果为空时用 UDP 公共 DNS 兜底。
 #[derive(Debug)]
-struct ResolverWithFallback;
+pub(crate) struct ResolverWithFallback;
 
 impl ureq::Resolver for ResolverWithFallback {
     fn resolve(&self, netloc: &str) -> io::Result<Vec<SocketAddr>> {
@@ -107,7 +107,7 @@ fn split_netloc(netloc: &str) -> Option<(&str, u16)> {
     Some((host, port.parse().ok()?))
 }
 
-fn fallback_resolve(netloc: &str) -> io::Result<Vec<SocketAddr>> {
+pub(crate) fn fallback_resolve(netloc: &str) -> io::Result<Vec<SocketAddr>> {
     let (host, port) = split_netloc(netloc)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("无效的地址：{netloc}")))?;
     if let Ok(ip) = host.parse::<IpAddr>() {

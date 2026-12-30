@@ -267,12 +267,16 @@ fn click_login(st: &mut LoginState) {
 fn start_update_check(st: &mut LoginState) {
     let queue = st.queue.clone();
     let hwnd_raw = st.hwnd.0 as usize;
+    let server = get_text(st.server).trim().to_string();
     spawn(move || {
         let local = pdm_core::version::current_version();
-        let result = pdm_core::github::check_for_update_with_timeouts(
+        // 先走鉴权服务 /api/version（Cloudflare 中转查询 GitHub，直连 GitHub 不可达时仍可检查），
+        // 失败再回退 GitHub 网页跳转；单段超时 3s 连接 / 6s 总时长。
+        let result = pdm_core::github::check_for_update_auto(
+            &server,
             &local,
-            std::time::Duration::from_secs(5),
-            std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(3),
+            std::time::Duration::from_secs(6),
         );
         match &result {
             Ok(Some(rel)) => pdm_automation::trace(&format!(
@@ -395,9 +399,22 @@ fn handle_events(st: &mut LoginState) {
                 set_text(st.hwnd, TITLE_LOGIN);
                 // 有新版本时询问；用户选择“是”会拉起更新器并退出进程（不登录）。
                 // 用户选择暂不更新、无更新、或检查失败/超时，都按正常登录继续。
-                if let Ok(Some(release)) = result {
-                    if prompt_update(st, &release) {
-                        return;
+                match result {
+                    Ok(Some(release)) => {
+                        if prompt_update(st, &release) {
+                            return;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        // 不再静默当作“无更新”：明确告知是检查失败（网络/服务不可达）
+                        msg_warn(
+                            Some(st.hwnd),
+                            &format!(
+                                "无法检查更新：{e}\n\n将直接进入软件；如已有新版本安装包，可手动运行升级。"
+                            ),
+                            "检查更新失败",
+                        );
                     }
                 }
                 if let Some(user) = st.pending_user.take() {

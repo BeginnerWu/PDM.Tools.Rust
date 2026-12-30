@@ -56,6 +56,7 @@ fn lookup_agent_with_timeouts(
         .timeout(total)
         .redirects(0)
         .user_agent(&ua)
+        .resolver(crate::gateway::ResolverWithFallback)
         .tls_connector(tls_connector()?)
         .build())
 }
@@ -66,6 +67,7 @@ fn download_agent() -> Result<ureq::Agent, String> {
         .timeout_connect(Duration::from_secs(15))
         .timeout_read(Duration::from_secs(120))
         .user_agent(&ua)
+        .resolver(crate::gateway::ResolverWithFallback)
         .tls_connector(tls_connector()?)
         .build())
 }
@@ -147,6 +149,66 @@ pub fn fetch_latest_release_with_timeouts(
     release_info_from_tag(&tag)
 }
 
+/// 通过鉴权服务（Cloudflare Worker）查询 GitHub 最新 Release。
+///
+/// 部分网络环境无法直连 github.com（连接超时、DNS 被固定到不可达 IP），但鉴权服务通常可达；
+/// Worker 的 `/api/version` 由 Cloudflare 出口访问 GitHub 并返回 `{ tag, version }`。
+pub fn fetch_latest_release_via_gateway(
+    gateway_base: &str,
+    connect: Duration,
+    total: Duration,
+) -> Result<ReleaseInfo, String> {
+    let base = gateway_base.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err("未配置鉴权服务地址".to_string());
+    }
+    let url = format!("{base}/api/version");
+    let response = lookup_agent_with_timeouts(connect, total)?
+        .get(&url)
+        .set("Accept", "application/json")
+        .call()
+        .map_err(|e| http_error("通过鉴权服务获取最新版本", e))?;
+    let text = response
+        .into_string()
+        .map_err(|e| format!("读取鉴权服务版本信息失败：{e}"))?;
+    parse_gateway_version(&text)
+}
+
+#[derive(serde::Deserialize)]
+struct GatewayVersionResp {
+    #[serde(default)]
+    tag: String,
+    #[serde(default)]
+    version: String,
+}
+
+fn parse_gateway_version(text: &str) -> Result<ReleaseInfo, String> {
+    let resp: GatewayVersionResp =
+        serde_json::from_str(text).map_err(|e| format!("版本信息不是有效 JSON：{e}"))?;
+    let mut tag = resp.tag.trim().to_string();
+    if tag.is_empty() {
+        let v = resp.version.trim();
+        if v.is_empty() {
+            return Err("版本信息缺少 tag/version".to_string());
+        }
+        tag = format!("v{}", v.trim_start_matches(|c: char| c == 'v' || c == 'V'));
+    }
+    release_info_from_tag(&tag)
+}
+
+/// 获取 GitHub 最新正式 Release：先查鉴权服务 `/api/version`，失败再直连 GitHub。
+pub fn fetch_latest_release_auto(
+    gateway_base: &str,
+    connect: Duration,
+    total: Duration,
+) -> Result<ReleaseInfo, String> {
+    match fetch_latest_release_via_gateway(gateway_base, connect, total) {
+        Ok(release) => Ok(release),
+        Err(gateway_err) => fetch_latest_release_with_timeouts(connect, total)
+            .map_err(|gh_err| format!("鉴权服务：{gateway_err}；GitHub 直连：{gh_err}")),
+    }
+}
+
 /// 查询是否有比 `current_version` 更新的正式版本；无更新返回 `Ok(None)`。
 pub fn check_for_update(current_version: &str) -> Result<Option<ReleaseInfo>, String> {
     let release = fetch_latest_release()?;
@@ -171,6 +233,21 @@ pub fn check_for_update_with_timeouts(
     }
 }
 
+/// 带超时的更新检查：先通过鉴权服务查询最新版本，失败再直连 GitHub。
+pub fn check_for_update_auto(
+    gateway_base: &str,
+    current_version: &str,
+    connect: Duration,
+    total: Duration,
+) -> Result<Option<ReleaseInfo>, String> {
+    let release = fetch_latest_release_auto(gateway_base, connect, total)?;
+    if is_newer(&release.version, current_version) {
+        Ok(Some(release))
+    } else {
+        Ok(None)
+    }
+}
+
 /// 校验安装包文件名必须是纯文件名。
 pub fn validate_asset_name(name: &str) -> Result<(), String> {
     if name.is_empty()
@@ -185,12 +262,26 @@ pub fn validate_asset_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// 下载 Release 中的 MSI 安装包到 `dest`。
+/// 下载 Release 中的 MSI 安装包到 `dest`（直连 GitHub）。
 ///
 /// 先写入 `<文件名>.part`，下载完整并校验长度后再重命名为目标文件；
 /// `progress(downloaded, total)` 会随下载进度回调（`total` 可能未知）。
 pub fn download_release_asset<F>(
     release: &ReleaseInfo,
+    dest: &Path,
+    progress: F,
+) -> Result<(), String>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    download_asset_from_url(&release.download_url, &release.asset_name, dest, progress)
+}
+
+/// 下载 Release 安装包：优先走鉴权服务的 `/api/download/<asset>` 中转（GitHub 不可达时仍可下载），
+/// 失败再回退 GitHub 直连。
+pub fn download_release_asset_auto<F>(
+    release: &ReleaseInfo,
+    gateway_base: &str,
     dest: &Path,
     mut progress: F,
 ) -> Result<(), String>
@@ -198,11 +289,38 @@ where
     F: FnMut(u64, Option<u64>),
 {
     validate_asset_name(&release.asset_name)?;
+    let base = gateway_base.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return download_asset_from_url(&release.download_url, &release.asset_name, dest, progress);
+    }
+    let encoded = release.asset_name.replace(' ', "%20");
+    let gateway_url = format!("{base}/api/download/{encoded}");
+    match download_asset_from_url(&gateway_url, &release.asset_name, dest, &mut progress) {
+        Ok(()) => Ok(()),
+        Err(gateway_err) => {
+            download_asset_from_url(&release.download_url, &release.asset_name, dest, progress)
+                .map_err(|gh_err| {
+                    format!("鉴权服务下载失败（{gateway_err}）；GitHub 直连下载也失败（{gh_err}）")
+                })
+        }
+    }
+}
+
+fn download_asset_from_url<F>(
+    url: &str,
+    asset_name: &str,
+    dest: &Path,
+    mut progress: F,
+) -> Result<(), String>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    validate_asset_name(asset_name)?;
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建下载目录失败：{e}"))?;
     }
     let response = download_agent()?
-        .get(&release.download_url)
+        .get(url)
         .call()
         .map_err(|e| http_error("下载安装包", e))?;
     let total = response
@@ -367,5 +485,80 @@ mod tests {
         assert!(is_newer("1.0.1", "1.0.0"));
         assert!(!is_newer("1.0.0", "1.0.0"));
         assert!(!is_newer("1.0.0", "1.0.0.0"));
+    }
+
+    #[test]
+    fn parses_gateway_version_responses() {
+        let info = parse_gateway_version(r#"{"tag":"v1.0.10","version":"1.0.10"}"#).unwrap();
+        assert_eq!(info.tag_name, "v1.0.10");
+        assert_eq!(info.version, "1.0.10");
+        assert_eq!(info.asset_name, "PDM-tools-1.0.10-win-x64.msi");
+        let info2 = parse_gateway_version(r#"{"version":"1.0.11"}"#).unwrap();
+        assert_eq!(info2.tag_name, "v1.0.11");
+        assert!(parse_gateway_version(r#"{"foo":1}"#).is_err());
+        assert!(parse_gateway_version("not json").is_err());
+    }
+
+    #[test]
+    #[ignore = "需要网络：验证经鉴权服务 /api/version 检查更新可用"]
+    fn check_for_update_auto_live() {
+        let server = "https://pdm.wurunxiang.cloudns.be";
+        let found = check_for_update_auto(
+            server,
+            "1.0.8",
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+        )
+        .expect("查询最新版本失败");
+        let release = found.expect("1.0.8 应检测到更新版本");
+        assert!(is_newer(&release.version, "1.0.8"));
+        assert_eq!(release.asset_name, format!("PDM-tools-{}-win-x64.msi", release.version));
+    }
+
+    #[test]
+    fn gateway_version_and_download_work_through_single_endpoint() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload = b"msi-from-gateway".to_vec();
+        let payload_srv = payload.clone();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req = [0u8; 2048];
+                let n = stream.read(&mut req).unwrap_or(0);
+                let text = String::from_utf8_lossy(&req[..n]);
+                let body: Vec<u8> = if text.starts_with("GET /api/version") {
+                    br#"{"tag":"v1.0.10","version":"1.0.10"}"#.to_vec()
+                } else {
+                    payload_srv.clone()
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+        let base = format!("http://{addr}");
+        let release =
+            fetch_latest_release_via_gateway(&base, Duration::from_secs(3), Duration::from_secs(5))
+                .unwrap();
+        assert_eq!(release.version, "1.0.10");
+        let dir = std::env::temp_dir().join(format!(
+            "pdm-gw-dl-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join(&release.asset_name);
+        // release.download_url 指向 GitHub（测试环境不可达时也应通过鉴权服务中转成功）
+        download_release_asset_auto(&release, &base, &dest, |_, _| {}).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), payload);
+        let _ = fs::remove_dir_all(&dir);
+        server.join().unwrap();
     }
 }

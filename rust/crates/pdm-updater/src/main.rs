@@ -755,16 +755,32 @@ impl Shared {
     }
 }
 
+/// 默认鉴权服务地址（Cloudflare Worker，提供 `/api/version` 与 `/api/download/<asset>` 中转，
+/// 解决部分网络无法直连 GitHub 的问题）。可用环境变量 `PDM_GATEWAY_URL` 覆盖。
+const DEFAULT_GATEWAY_URL: &str = "https://pdm.wurunxiang.cloudns.be";
+
+fn gateway_url() -> String {
+    std::env::var("PDM_GATEWAY_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_GATEWAY_URL.to_string())
+}
+
 /// 阶段0：准备要安装的 `.msi`。
-/// - 优先向 GitHub 查询最新 Release：`update_temp` 中恰好是同一版本则复用，否则清理掉
-///   残留的旧安装包并重新下载（防止旧版 MSI 被误装导致 MSI 降级安装失败）。
-/// - GitHub 不可达时：仅当缓存包版本严格高于当前已安装版本才允许离线安装。
+/// - 先通过鉴权服务 `/api/version`（失败回退 GitHub）查询最新 Release：`update_temp` 中恰好是
+///   同一版本则复用，否则清理掉残留的旧安装包并重新下载（防止旧版 MSI 被误装导致 MSI 降级安装失败）。
+/// - 查询与下载都不可达时：仅当缓存包版本严格高于当前已安装版本才允许离线安装。
 fn prepare_installer(shared: &Shared, main_exe_path: &str) -> Result<String, String> {
     let dir = update_temp_dir();
     fs::create_dir_all(&dir).map_err(|e| format!("创建临时目录失败：{e}"))?;
 
-    shared.report(5, "正在获取 GitHub 最新版本...");
-    match pdm_core::github::fetch_latest_release() {
+    shared.report(5, "正在获取最新版本...");
+    match pdm_core::github::fetch_latest_release_auto(
+        &gateway_url(),
+        Duration::from_secs(4),
+        Duration::from_secs(8),
+    ) {
         Ok(release) => {
             pdm_core::github::validate_asset_name(&release.asset_name)?;
             let local = dir.join(&release.asset_name);
@@ -783,7 +799,7 @@ fn prepare_installer(shared: &Shared, main_exe_path: &str) -> Result<String, Str
             Ok(local.to_string_lossy().to_string())
         }
         Err(err) => {
-            debug_log(&format!("{}: 获取 GitHub 最新版本失败: {}\n", now_text(), err));
+            debug_log(&format!("{}: 获取最新版本失败: {}\n", now_text(), err));
             let installed = installed_version(main_exe_path);
             let mut best: Option<(String, PathBuf)> = None;
             for p in list_temp_msis(&dir) {
@@ -833,17 +849,22 @@ fn download_release(
     shared.report(10, &format!("正在下载 v{} 升级包...", release.version));
     let mut last_percent = 10i32;
     let version = release.version.clone();
-    let download = pdm_core::github::download_release_asset(release, local, |downloaded, total| {
-        if let Some(total) = total {
-            if total > 0 {
-                let percent = 10 + ((downloaded.saturating_mul(15) / total) as i32).clamp(0, 15);
-                if percent > last_percent {
-                    last_percent = percent;
-                    shared.report(percent, &format!("正在下载 v{version} 升级包... {percent}%"));
+    let download = pdm_core::github::download_release_asset_auto(
+        release,
+        &gateway_url(),
+        local,
+        |downloaded, total| {
+            if let Some(total) = total {
+                if total > 0 {
+                    let percent = 10 + ((downloaded.saturating_mul(15) / total) as i32).clamp(0, 15);
+                    if percent > last_percent {
+                        last_percent = percent;
+                        shared.report(percent, &format!("正在下载 v{version} 升级包... {percent}%"));
+                    }
                 }
             }
-        }
-    });
+        },
+    );
     download?;
     shared.report(25, "升级包下载完成");
     Ok(())
