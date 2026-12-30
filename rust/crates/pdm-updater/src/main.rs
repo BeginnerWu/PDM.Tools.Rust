@@ -79,11 +79,22 @@ fn startup_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-fn find_temp_msi(dir: &Path) -> Result<Option<PathBuf>, String> {
-    if !dir.is_dir() {
-        return Ok(None);
+/// 从安装包文件名解析版本号，如 `PDM-tools-1.0.9-win-x64.msi` -> `1.0.9`。
+fn msi_version_from_name(name: &str) -> Option<String> {
+    let lower = name.trim().to_ascii_lowercase();
+    let ver = lower
+        .strip_prefix("pdm-tools-")?
+        .strip_suffix("-win-x64.msi")?;
+    if pdm_core::version::parse_version(ver).is_some() {
+        Some(ver.to_string())
+    } else {
+        None
     }
-    let mut msi_files: Vec<PathBuf> = Vec::new();
+}
+
+/// 列出 `update_temp` 下所有 `.msi` 文件。
+fn list_temp_msis(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
     if let Ok(rd) = fs::read_dir(dir) {
         for entry in rd.flatten() {
             let p = entry.path();
@@ -92,15 +103,45 @@ fn find_temp_msi(dir: &Path) -> Result<Option<PathBuf>, String> {
                     .map(|e| e.to_string_lossy().eq_ignore_ascii_case("msi"))
                     .unwrap_or(false)
             {
-                msi_files.push(p);
+                out.push(p);
             }
         }
     }
-    match msi_files.len() {
-        0 => Ok(None),
-        1 => Ok(Some(msi_files.remove(0))),
-        _ => Err("update_temp下有多个msi文件，请检查！".to_string()),
+    out
+}
+
+/// 删除 `update_temp` 中除 `keep` 以外的旧安装包与下载残留（`.msi` / `.part`）。
+fn cleanup_stale_packages(dir: &Path, keep: Option<&Path>) {
+    if let Ok(rd) = fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if !p.is_file() || keep.map(|k| k == p.as_path()).unwrap_or(false) {
+                continue;
+            }
+            let ext = p
+                .extension()
+                .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            if ext == "msi" || ext == "part" {
+                debug_log(&format!("{}: 清理旧安装包: {}\n", now_text(), p.display()));
+                let _ = fs::remove_file(&p);
+            }
+        }
     }
+}
+
+/// 已安装 PDM tools 的版本：优先注册表 `Version`，否则读取主程序 exe 的文件版本。
+fn installed_version(main_exe_path: &str) -> Option<String> {
+    if let Some(v) = unsafe { reg_open_string(r"SOFTWARE\WuAdrian\PDM tools", "Version") } {
+        if !v.trim().is_empty() {
+            return Some(v);
+        }
+    }
+    let p = Path::new(main_exe_path);
+    if p.is_file() {
+        return pdm_core::version::read_file_version(p);
+    }
+    None
 }
 
 /// 尝试推断主程序 exe 路径：优先注册表记录的安装目录，其次更新器同目录。
@@ -162,25 +203,14 @@ fn parse_arguments(args: &[String]) -> Option<UpdaterConfig> {
     }
 
     // 单参数（主程序调用时传入 `<MainExePath>`）或无参数（手动双击）：
-    // 先在 update_temp 下查找已有安装包；没有缓存时，随后由工作线程从
-    // GitHub 最新 Release 下载 `.msi` 安装包。
+    // 是否复用 `update_temp` 中的缓存安装包，统一在后台线程里结合 GitHub 最新
+    // 版本判断（见 `prepare_installer`），避免误装残留的旧版本 MSI 导致降级失败。
     if args.len() == 1 {
         config.main_exe_path = args[0].clone();
     } else {
         config.main_exe_path = infer_main_exe_path();
     }
-    let temp_updates_dir = update_temp_dir();
-    match find_temp_msi(&temp_updates_dir) {
-        Ok(Some(p)) => {
-            config.installer_path = p.to_string_lossy().to_string();
-            Some(config)
-        }
-        Ok(None) => Some(config),
-        Err(msg) => {
-            msg_error(None, &msg, "错误");
-            None
-        }
-    }
+    Some(config)
 }
 
 // ============================ 工具函数 ============================
@@ -491,9 +521,47 @@ fn describe_exit_code(code: u32, error_msg: &mut String) {
     }
 }
 
-fn install_update(config: &UpdaterConfig) -> bool {
+/// 读取 MSI 详细日志（`msiexec /L*V` 输出为 UTF-16LE 带 BOM，同时兼容 UTF-8 文本）。
+fn read_msi_log(path: &Path) -> String {
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) => return format!("无法读取日志文件: {e}"),
+    };
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else if bytes.starts_with(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(&bytes).trim_start_matches('\u{feff}').to_string()
+    }
+}
+
+/// 把 MSI 退出码与日志归纳成简短原因，用于失败弹窗。
+fn summarize_install_failure(code: u32, log: &str) -> String {
+    if log.contains("无法降级安装") || log.contains("WIX_DOWNGRADE_DETECTED") {
+        return format!("本机已安装更高版本，无法降级安装（MSI 返回码 {code}）");
+    }
+    match code {
+        1602 => "安装被取消（MSI 返回码 1602）".to_string(),
+        1603 => "安装失败（MSI 返回码 1603，详情见安装日志）".to_string(),
+        1607 => "安装失败（MSI 返回码 1607，可能文件被占用或权限不足）".to_string(),
+        1618 => "另一个安装正在进行，请稍后重试（MSI 返回码 1618）".to_string(),
+        1638 => "已安装同一或更高版本（MSI 返回码 1638）".to_string(),
+        other => format!("安装失败（MSI 返回码 {other}）"),
+    }
+}
+
+fn install_update(config: &UpdaterConfig) -> Result<(), String> {
     if config.installer_path.is_empty() || !Path::new(&config.installer_path).exists() {
-        return false;
+        return Err("安装包不存在".to_string());
     }
 
     let installer_path = config.installer_path.clone();
@@ -525,7 +593,7 @@ fn install_update(config: &UpdaterConfig) -> bool {
                         &temp_path("updater_error.log"),
                         &format!("{}: {}\n", now_text(), error_msg),
                     );
-                    return false;
+                    return Err("无法读取安装路径，升级失败".to_string());
                 }
             }
         }
@@ -544,14 +612,11 @@ fn install_update(config: &UpdaterConfig) -> bool {
     debug_log(&format!("{}: Installer Path: {}\n", now_text(), installer_path));
 
     let Some(exit_code) = run_msiexec(&arguments) else {
-        return false;
+        return Err("无法启动 msiexec 安装程序（可能取消了管理员授权）".to_string());
     };
 
     let log_content = if log_path.exists() {
-        match fs::read_to_string(&log_path) {
-            Ok(text) => text,
-            Err(e) => format!("无法读取日志文件: {e}"),
-        }
+        read_msi_log(&log_path)
     } else {
         String::new()
     };
@@ -565,7 +630,7 @@ fn install_update(config: &UpdaterConfig) -> bool {
         match run_msiexec(&backup_arguments) {
             Some(0) => {
                 debug_log(&format!("{}: 备用方案安装成功！\n", now_text()));
-                return true;
+                return Ok(());
             }
             Some(code) => {
                 debug_log(&format!("{}: 备用方案也失败，返回码: {}\n", now_text(), code));
@@ -594,14 +659,18 @@ fn install_update(config: &UpdaterConfig) -> bool {
         let stamp = format!("{}: {}\n", now_text(), error_msg);
         append_log(&install_dir.join("updater_error.log"), &stamp);
         append_log(&temp_path("updater_error.log"), &stamp);
-    } else {
-        append_log(
-            &install_dir.join("updater_success.log"),
-            &format!("{}: 安装成功，返回码: {}\n", now_text(), exit_code),
-        );
+        return Err(format!(
+            "{}\n日志：{}",
+            summarize_install_failure(exit_code, &log_content),
+            log_path_str
+        ));
     }
 
-    exit_code == 0
+    append_log(
+        &install_dir.join("updater_success.log"),
+        &format!("{}: 安装成功，返回码: {}\n", now_text(), exit_code),
+    );
+    Ok(())
 }
 
 fn cleanup_temp_files(installer_path: &str) {
@@ -644,7 +713,8 @@ fn restart_main_program(main_exe_path: &str) {
 #[derive(Clone)]
 enum Outcome {
     Success,
-    InstallFailed,
+    /// 安装 MSI 失败，附带原因（含日志路径）。
+    InstallFailed(String),
     /// 从 GitHub 下载升级包失败，附带具体原因。
     DownloadFailed(String),
 }
@@ -685,21 +755,85 @@ impl Shared {
     }
 }
 
-/// 单参数启动且本地无缓存安装包时：从 GitHub 最新 Release 下载 `.msi` 安装包。
-fn download_installer(shared: &Shared) -> Result<String, String> {
-    shared.report(5, "正在获取 GitHub 最新版本...");
-    let release = pdm_core::github::fetch_latest_release()
-        .map_err(|e| format!("获取最新版本失败：{e}"))?;
-    pdm_core::github::validate_asset_name(&release.asset_name)?;
-
+/// 阶段0：准备要安装的 `.msi`。
+/// - 优先向 GitHub 查询最新 Release：`update_temp` 中恰好是同一版本则复用，否则清理掉
+///   残留的旧安装包并重新下载（防止旧版 MSI 被误装导致 MSI 降级安装失败）。
+/// - GitHub 不可达时：仅当缓存包版本严格高于当前已安装版本才允许离线安装。
+fn prepare_installer(shared: &Shared, main_exe_path: &str) -> Result<String, String> {
     let dir = update_temp_dir();
     fs::create_dir_all(&dir).map_err(|e| format!("创建临时目录失败：{e}"))?;
-    let local = dir.join(&release.asset_name);
 
+    shared.report(5, "正在获取 GitHub 最新版本...");
+    match pdm_core::github::fetch_latest_release() {
+        Ok(release) => {
+            pdm_core::github::validate_asset_name(&release.asset_name)?;
+            let local = dir.join(&release.asset_name);
+            cleanup_stale_packages(&dir, Some(&local));
+            if local.is_file() && fs::metadata(&local).map(|m| m.len() > 0).unwrap_or(false) {
+                debug_log(&format!(
+                    "{}: 复用已下载的升级包 v{}\n",
+                    now_text(),
+                    release.version
+                ));
+                shared.report(25, &format!("使用已下载的 v{} 升级包", release.version));
+                return Ok(local.to_string_lossy().to_string());
+            }
+            let _ = fs::remove_file(&local);
+            download_release(shared, &release, &local)?;
+            Ok(local.to_string_lossy().to_string())
+        }
+        Err(err) => {
+            debug_log(&format!("{}: 获取 GitHub 最新版本失败: {}\n", now_text(), err));
+            let installed = installed_version(main_exe_path);
+            let mut best: Option<(String, PathBuf)> = None;
+            for p in list_temp_msis(&dir) {
+                let Some(name) = p.file_name().map(|n| n.to_string_lossy().to_string()) else {
+                    continue;
+                };
+                let Some(ver) = msi_version_from_name(&name) else {
+                    continue;
+                };
+                let usable = match installed.as_deref() {
+                    Some(cur) => pdm_core::version::is_newer(&ver, cur),
+                    None => true,
+                };
+                if !usable {
+                    continue;
+                }
+                let better = match &best {
+                    Some((b, _)) => pdm_core::version::is_newer(&ver, b),
+                    None => true,
+                };
+                if better {
+                    best = Some((ver, p));
+                }
+            }
+            if let Some((ver, p)) = best {
+                cleanup_stale_packages(&dir, Some(&p));
+                debug_log(&format!(
+                    "{}: GitHub 不可达，离线使用缓存安装包 v{}\n",
+                    now_text(),
+                    ver
+                ));
+                shared.report(25, &format!("使用本地缓存的 v{ver} 安装包"));
+                return Ok(p.to_string_lossy().to_string());
+            }
+            Err(format!(
+                "无法获取最新版本：{err}\n本地也没有比当前版本更新的安装包，请检查网络后重试"
+            ))
+        }
+    }
+}
+
+fn download_release(
+    shared: &Shared,
+    release: &pdm_core::github::ReleaseInfo,
+    local: &Path,
+) -> Result<(), String> {
     shared.report(10, &format!("正在下载 v{} 升级包...", release.version));
     let mut last_percent = 10i32;
     let version = release.version.clone();
-    let download = pdm_core::github::download_release_asset(&release, &local, |downloaded, total| {
+    let download = pdm_core::github::download_release_asset(release, local, |downloaded, total| {
         if let Some(total) = total {
             if total > 0 {
                 let percent = 10 + ((downloaded.saturating_mul(15) / total) as i32).clamp(0, 15);
@@ -710,17 +844,15 @@ fn download_installer(shared: &Shared) -> Result<String, String> {
             }
         }
     });
-    if let Err(e) = download {
-        return Err(e);
-    }
+    download?;
     shared.report(25, "升级包下载完成");
-    Ok(local.to_string_lossy().to_string())
+    Ok(())
 }
 
 fn worker(shared: Arc<Shared>, mut config: UpdaterConfig) {
-    // 阶段0：若没有本地安装包，从 GitHub 最新 Release 下载（单参数启动流程）
+    // 阶段0：未显式传入安装包时，按 GitHub 最新版本准备升级包（并清理遗留的旧 MSI）
     if config.installer_path.is_empty() {
-        match download_installer(&shared) {
+        match prepare_installer(&shared, &config.main_exe_path) {
             Ok(path) => config.installer_path = path,
             Err(e) => {
                 shared.finish(100, "下载升级包失败", Outcome::DownloadFailed(e));
@@ -739,9 +871,8 @@ fn worker(shared: Arc<Shared>, mut config: UpdaterConfig) {
 
     // 阶段3：安装新版本
     shared.report(50, "正在安装新版本...");
-    let ok = install_update(&config);
-    if !ok {
-        shared.finish(100, "安装失败", Outcome::InstallFailed);
+    if let Err(reason) = install_update(&config) {
+        shared.finish(100, "安装失败", Outcome::InstallFailed(reason));
         return;
     }
 
@@ -854,8 +985,8 @@ fn on_finished(st: &mut UiState, outcome: Outcome) {
             }
             destroy_window(st.hwnd);
         }
-        Outcome::InstallFailed => {
-            msg_error(Some(st.hwnd), "安装失败，请检查安装包是否损坏", "升级失败");
+        Outcome::InstallFailed(reason) => {
+            msg_error(Some(st.hwnd), &format!("安装失败：{reason}"), "升级失败");
             destroy_window(st.hwnd);
         }
         Outcome::DownloadFailed(e) => {
@@ -977,5 +1108,45 @@ fn main() {
 fn com_init_for_shell() {
     unsafe {
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_msi_version_from_file_name() {
+        assert_eq!(msi_version_from_name("PDM-tools-1.0.9-win-x64.msi").as_deref(), Some("1.0.9"));
+        assert_eq!(msi_version_from_name("pdm-tools-1.2.3-win-x64.MSI").as_deref(), Some("1.2.3"));
+        assert_eq!(msi_version_from_name("PDM-tools-1.0.7-win-x64.msi.part"), None);
+        assert_eq!(msi_version_from_name("PDM-tools-win-x64.msi"), None);
+        assert_eq!(msi_version_from_name("other.msi"), None);
+    }
+
+    #[test]
+    fn summarizes_install_failures() {
+        let downgrade = "产品: PDM tools -- 已安装更高版本，无法降级安装。\n";
+        assert!(summarize_install_failure(1603, downgrade).contains("无法降级安装"));
+        assert!(summarize_install_failure(1603, "generic").contains("1603"));
+        assert!(summarize_install_failure(1618, "").contains("1618"));
+    }
+
+    #[test]
+    fn reads_utf16le_and_utf8_msi_logs() {
+        let dir = std::env::temp_dir();
+        let utf16 = dir.join(format!("pdm_updater_log_utf16_{}.log", std::process::id()));
+        let mut bytes = vec![0xFFu8, 0xFE];
+        for u in "安装失败 1603".encode_utf16() {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        fs::write(&utf16, &bytes).unwrap();
+        assert_eq!(read_msi_log(&utf16), "安装失败 1603");
+        let _ = fs::remove_file(&utf16);
+
+        let utf8 = dir.join(format!("pdm_updater_log_utf8_{}.log", std::process::id()));
+        fs::write(&utf8, "\u{feff}hello").unwrap();
+        assert_eq!(read_msi_log(&utf8), "hello");
+        let _ = fs::remove_file(&utf8);
     }
 }
